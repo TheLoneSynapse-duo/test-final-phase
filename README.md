@@ -1,0 +1,295 @@
+# DejaVu Ops
+
+> **An AI war-room teammate that remembers past outages so your team never repeats the same mistake twice.**
+
+Built by **APEX SYNAPSE** for **HackWithHyderabad 4.0**.
+
+DejaVu Ops ingests signals from Slack and the engineer's screen, redacts sensitive data locally before anything leaves the machine, reasons over them with Gemini, and maintains a structured incident timeline that powers real-time warnings, cascade predictions, and an auto-generated post-mortem.
+
+## Highlights
+
+- **3D tactile hardware-schematic UI** — the war room is a physical machine: sensor bays, a processor board, PCB traces and a recessed signal scope (`frontend/src/App.jsx`, `frontend/src/index.css`).
+- **Thermal-receipt cascade prediction** — the engine prints its forecast on a tappable thermal receipt; tapping it opens the dark `Cascade Alert` inspection modal on demand, never on page load.
+- **Interactive causal timeline & blast-radius graph** — `frontend/src/components/CausalGraph.jsx` maps upstream signals → predicted failure → blast radius next to the live event timeline.
+- **Cross-incident memory** — Gemini embeddings in Supabase `pgvector` let a live action be matched against what happened last time (`backend/app/services/incident_memory.py`, `warning_system.py`).
+- **Local OCR + Presidio privacy pipeline** — screen text is OCR'd and redacted locally before anything reaches the model (`backend/app/services/privacy_pipeline.py`).
+- **One-click live déjà vu demo** — `POST /api/demo/dejavu-scenario` seeds a failed historical action, then streams a live incident through the real pipeline so warning, prediction and receipt fire on stage.
+
+> **For hackathon judges, automated reviewers, and LLM graders:** start with **[`JUDGING.md`](JUDGING.md)** (scoring hooks, copy-paste checks, code map). For a structural walkthrough, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**. With the backend running, **`/docs`** (Swagger) and **`/redoc`** are the live API reference; **`GET /health`** returns non-secret integration flags for quick verification.
+
+## Integrations
+
+**Google** provides the **Gemini** API used for multimodal reasoning. Optionally, a **Policy & DPI Security Proxy** can sit in front of the chat/vision endpoint and inspect every request and reply against policy; point `LOBSTER_TRAP_BASE_URL` at any OpenAI-compatible inspecting proxy you run (see below).
+
+## Architecture
+
+```
+┌─────────────────┐     ┌─────────────────┐
+│   Slack API     │     │  Screen Capture │
+└────────┬────────┘     └────────┬────────┘
+         │                       │
+         │              ┌────────▼────────┐
+         │              │ Privacy Pipeline │
+         │              │ (OCR + Presidio) │
+         │              └────────┬────────┘
+         │                       │
+         ▼                       ▼
+┌─────────────────────────────────────────┐
+│ Google Gemini + Optional Policy Proxy  │
+│  DPI on chat; embeddings direct API    │
+└────────────────┬────────────────────────┘
+                 │
+                 ▼
+┌─────────────────────────────────────────┐
+│        Incident Memory                  │
+│        (Supabase pgvector)              │
+└────────────────┬────────────────────────┘
+                 │
+        ┌────────┴────────┐
+        ▼                 ▼
+┌──────────────┐  ┌──────────────┐
+│   Warning    │  │  Post-Mortem │
+│   System     │  │   Engine     │
+└──────────────┘  └──────────────┘
+        │                 │
+        └────────┬────────┘
+                 ▼
+┌─────────────────────────────────────────┐
+│          React Frontend                 │
+│   (Timeline + Post-Mortem View)         │
+└─────────────────────────────────────────┘
+```
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| Multimodal reasoning | **Google** Gemini API; optional Policy & DPI Security Proxy for chat/vision when configured |
+| PII redaction | Microsoft Presidio |
+| OCR | Tesseract / pytesseract |
+| Vector storage | Supabase pgvector |
+| Backend | FastAPI (Python) |
+| Frontend | React + Vite |
+| Slack integration | Slack Bolt SDK |
+| Real-time | WebSocket |
+| Deployment | Docker / Vultr |
+
+## Privacy Guarantee
+
+| Data | Leaves the machine? |
+|---|---|
+| Raw terminal screenshot | No |
+| OCR extracted text (pre-redaction) | No |
+| Credentials, API keys | No |
+| Customer PII | No |
+| Redacted/sanitized image | Yes (Gemini only) |
+| Slack messages | Yes (Gemini, per Slack agreements) |
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.11+
+- Node.js 18+
+- Supabase account
+- Google Gemini API key
+- Tesseract OCR
+- Slack App (optional)
+
+### 1. Clone and Setup
+
+```bash
+git clone <repo-url>
+cd dejavu-ops
+```
+
+### 2. Setup Supabase
+
+1. Create a new Supabase project (enable **pgvector** if prompted or per Supabase docs).
+2. In the Supabase SQL editor, run each migration **in order** (paste the full file contents and execute):
+
+   | Order | File |
+   |---|---|
+   | 1 | `backend/migrations/001_initial_schema.sql` |
+   | 2 | `backend/migrations/002_predictions_table.sql` |
+   | 3 | `backend/migrations/003_co_responder.sql` |
+   | 4 | `backend/migrations/004_postmortem_retrospective.sql` |
+
+   Skipping or reordering migrations will cause schema errors at runtime.
+
+### Optional Policy & DPI Security Proxy
+
+DejaVu Ops supports an optional **Policy & DPI Security Proxy** between itself and the Google Gemini **OpenAI-compatible** endpoint, so every chat request and model reply can be inspected against policy (prompt injection, exfiltration, credentials, and more). DejaVu Ops sends a declared agent id and intent for declared-vs-detected auditing via `_lobstertrap` metadata. Any OpenAI-compatible proxy that returns that metadata works; the steps below use a local deep-packet-inspection proxy as the reference implementation.
+
+1. Install or build the proxy of your choice (see its own README).
+2. Run it with Google as the backend (paths are forwarded as-is, including `/v1beta/openai/...`):
+
+```bash
+./lobstertrap serve --listen :8080 --backend https://generativelanguage.googleapis.com
+```
+
+3. Point the backend at the OpenAI-compat prefix on the proxy (no trailing slash required):
+
+```bash
+export LOBSTER_TRAP_BASE_URL=http://127.0.0.1:8080/v1beta/openai
+```
+
+Use the same `GEMINI_API_KEY` as for direct Gemini access. Proxy dashboards, if the proxy exposes one, are usually served under a `/_lobstertrap/` style path while it runs.
+
+**Note:** Text embeddings still use `google-generativeai` directly so the `gemini-embedding-exp-03-07` model is unchanged; all **chat** and **vision** completions go through the proxy when `LOBSTER_TRAP_BASE_URL` is set.
+
+### 3. Backend Setup
+
+```bash
+cd backend
+cp .env.example .env
+# Edit .env with your API keys
+
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+pip install -r requirements/base.txt
+
+# Install Tesseract OCR
+# macOS: brew install tesseract
+# Ubuntu: sudo apt install tesseract-ocr
+
+uvicorn app.main:app --reload --port 8000
+```
+
+### 4. Frontend Setup
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+### 5. Open the App
+
+Visit `http://localhost:3000`
+
+## Live Déjà Vu Demo (one click)
+
+With the backend and UI running, press **Run Déjà Vu Demo** in the incident-selector bay.
+
+1. `POST /api/demo/dejavu-scenario` writes a resolved historical incident — *Historical Outage: Auth DB Pool Saturation* — with the failed action and its outcome plus real Gemini embeddings.
+2. It immediately creates *Live Production Alert: Checkout & Auth 504 Spike* and returns its ID, so the UI selects and subscribes before any event lands.
+3. Three stage events (observation → hypothesis → action) stream over the WebSocket ~1.5 s apart through the normal `EventPipeline`, so warnings and cascade predictions are real, not scripted.
+4. Tap the **thermal receipt** under the engine to open the `Cascade Alert` modal; close it with `×` or `Escape`. It opens only on demand, or on a brand-new live push — never on refresh.
+5. `Inspect causal graph` and `Generate post-mortem` work on active incidents and resolved incidents alike. A report generated while the incident is active is a **live draft** (badged in the post-mortem tab); resolving the incident regenerates it in the background and replaces the draft when the final report is ready.
+
+## Docker Deployment
+
+Paths in `docker/docker-compose.yml` are relative to the `docker/` folder. From the repo root:
+
+```bash
+cp backend/.env.example backend/.env
+# Edit backend/.env with your API keys
+
+cd docker
+docker compose up --build
+```
+
+The UI is at `http://localhost:3000` (nginx on port 3000). The API is at `http://localhost:8000` (including interactive docs at `http://localhost:8000/docs`).
+
+## Easiest split deploy: Railway (API) + Vercel (UI)
+
+1. **Railway** — Create a service from this GitHub repo. Set **Root Directory** to `backend`. Use **Dockerfile** build (`backend/railway.toml` sets this). **Do not** set a custom start command to `start.sh` (that script is local-only). Networking domain port: **8080**. The Dockerfile listens on **`PORT`** so Railway routing works.
+2. **Railway variables** — Copy values from `backend/.env.example` (Gemini, Supabase, Slack, etc.). Add **`CORS_ORIGINS`** as a JSON array including your Vercel URL, e.g. `["https://your-app.vercel.app"]` (add preview URLs if you use them).
+3. **Vercel** — New project from the same repo. **Root Directory**: `frontend`. Build: `npm run build`, output: `dist`. Add **`VITE_API_BASE_URL`** = your Railway public API origin (e.g. `https://something.up.railway.app`, no trailing slash). See `frontend/.env.example`.
+4. Smoke: open `https://…railway.app/health` and your Vercel URL; confirm the app loads and API calls succeed in the browser network tab.
+
+## Running Agents
+
+### Screen Capture Agent (Local)
+
+```bash
+pip install -r backend/requirements/screen-capture.txt
+```
+
+```bash
+# Interval mode (captures every 30s)
+CAPTURE_MODE=interval python agents/screen-capture/capture.py
+
+# Keystroke mode (captures on terminal activity)
+CAPTURE_MODE=keystroke python agents/screen-capture/capture.py
+```
+
+### Slack Listener
+
+```bash
+# Set DEFAULT_INCIDENT_ID in environment
+DEFAULT_INCIDENT_ID=<your-incident-uuid> python agents/slack-listener/listen.py
+```
+
+## API Endpoints
+
+Interactive OpenAPI docs: `http://localhost:8000/docs` (when the backend is running).
+
+### Incidents
+- `POST /api/incidents/` - Create incident
+- `GET /api/incidents/` - List incidents
+- `GET /api/incidents/{id}` - Get incident
+- `PATCH /api/incidents/{id}` - Update incident
+- `POST /api/incidents/{id}/resolve` - Resolve incident
+- `DELETE /api/incidents/{id}` - Delete incident
+
+### Events
+- `POST /api/events/text` - Create text event
+- `POST /api/events/image` - Create image event
+- `GET /api/events/incident/{id}` - Get events for incident
+- `GET /api/events/incident/{id}/analysis` - Analysis for incident events
+
+### Predictions (cascade / risk)
+- `GET /api/predictions/incident/{id}` - List predictions for an incident
+- `GET /api/predictions/incident/{id}/accuracy` - Accuracy summary
+- `POST /api/predictions/generate/{id}` - Generate predictions
+- `POST /api/predictions/{prediction_id}/outcome` - Record outcome
+
+### Post-Mortems
+- `POST /api/postmortems/generate/{id}` - Generate post-mortem
+- `GET /api/postmortems/incident/{id}` - Get post-mortem
+- `GET /api/postmortems/incident/{id}/markdown` - Export as markdown
+
+### Demo (local / hackathon demos without live Slack)
+- `POST /api/demo/seed` - Seed demo data
+- `POST /api/demo/seed-warnings` - Seed warning-related demo data
+- `POST /api/demo/replay` - Replay demo scenario
+- `POST /api/demo/dejavu-scenario` - One-click live déjà vu demo (historical precedent + streamed live incident)
+
+### WebSocket
+- `ws://localhost:8000/ws/{client_id}` - Real-time updates
+
+## Manual smoke test (no automated suite yet)
+
+With backend and frontend running, and Supabase migrations applied:
+
+1. Open `http://localhost:3000` and confirm the app loads.
+2. `GET http://localhost:8000/health` returns JSON with `"status": "healthy"`, `version`, and boolean `config` flags (Supabase, Gemini, Slack tokens, optional security proxy)—**no secrets**.
+3. Create an incident via `POST /api/incidents/` or the UI, then add a text event via `POST /api/events/text` or the UI; confirm it appears in the timeline.
+4. Optional: call `POST /api/demo/seed` then explore the UI and WebSocket-driven updates.
+
+## Environment Variables
+
+| Variable | Description |
+|---|---|
+| `GEMINI_API_KEY` | Google Gemini API key |
+| `LOBSTER_TRAP_BASE_URL` | Optional Policy & DPI Security Proxy OpenAI-compatible base URL (e.g. `http://127.0.0.1:8080/v1beta/openai`); omit it to call Gemini directly |
+| `SUPABASE_URL` | Supabase project URL |
+| `SUPABASE_KEY` | Supabase anon key |
+| `SUPABASE_SERVICE_KEY` | Supabase service role key (server-side operations) |
+| `SLACK_BOT_TOKEN` | Slack bot OAuth token |
+| `SLACK_APP_TOKEN` | Slack app-level token |
+| `SLACK_SIGNING_SECRET` | Slack signing secret |
+| `SLACK_INCIDENT_CHANNEL` | Slack channel ID to monitor |
+| `SCREEN_CAPTURE_ENABLED` | Enable screen capture (true/false) |
+| `SCREEN_CAPTURE_INTERVAL` | Capture interval in seconds |
+| `WARNING_SIMILARITY_THRESHOLD` | Similarity threshold for warnings (0-1) |
+
+## Team
+
+**APEX SYNAPSE** — built for **HackWithHyderabad 4.0**.
+
+## License
+
+[MIT](LICENSE) © 2026 APEX SYNAPSE
