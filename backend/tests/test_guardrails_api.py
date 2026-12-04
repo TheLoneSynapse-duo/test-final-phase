@@ -116,6 +116,44 @@ def test_adopting_writes_a_versioned_rule_file(tmp_path, monkeypatch):
     assert [r.rule["version"] for r in load_rules(tmp_path)[0]] == [1]
 
 
+def test_saving_the_same_draft_twice_reuses_the_pending_version(tmp_path, monkeypatch):
+    from app.routes import guardrails as guardrail_routes
+
+    monkeypatch.setenv("DEJAVU_RULE_DIR", str(tmp_path / "rules"))
+    monkeypatch.setenv("DEJAVU_DRAFT_DIR", str(tmp_path / "drafts"))
+
+    payload = guardrail_routes.DraftRequest(
+        incident_id="INC-2026-03-14-CHECKOUT-POOL",
+        allocation=160,
+        allocation_source="160 reserved for checkout",
+    )
+    first = asyncio.run(guardrail_routes.save_draft_rule(payload))
+    second = asyncio.run(guardrail_routes.save_draft_rule(payload))
+
+    assert first["rule"]["version"] == 1
+    assert second["reused"] is True
+    assert second["rule"]["version"] == 1
+    assert [p.name for p in (tmp_path / "drafts").glob("*.json")] == ["checkout-api-db-pool-budget.v1.json"]
+
+    # Changing the recorded allocation is a genuinely new draft, not a reuse.
+    changed = asyncio.run(guardrail_routes.save_draft_rule(
+        guardrail_routes.DraftRequest(
+            incident_id="INC-2026-03-14-CHECKOUT-POOL",
+            allocation=200,
+            allocation_source="200 reserved for checkout after the capacity review",
+        )
+    ))
+    assert changed["reused"] is False
+    assert changed["rule"]["version"] == 2
+
+
+def test_draft_evidence_prefers_the_rollout_note_over_the_alert():
+    result = asyncio.run(routes.draft_rule(routes.DraftRequest(allocation=160)))
+    quote = result["rule"]["evidence"]["quote"]
+    assert "255 connections" in quote
+    assert result["rule"]["evidence"]["reference"].endswith("event-checkout-pool-rollout")
+
+
 def test_extract_reports_the_allocation_without_inventing_one():
     with_allocation = asyncio.run(routes.extract_evidence(routes.ExtractRequest(
         report="The primary database allows max_connections = 160. Contact oncall@example.com."

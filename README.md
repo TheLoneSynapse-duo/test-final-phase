@@ -14,7 +14,7 @@ DejaVu Ops ingests signals from Slack and the engineer's screen, redacts sensiti
 - **Cross-incident memory** — Gemini embeddings in Supabase `pgvector` let a live action be matched against what happened last time (`backend/app/services/incident_memory.py`, `warning_system.py`).
 - **Local OCR + Presidio privacy pipeline** — screen text is OCR'd and redacted locally before anything reaches the model (`backend/app/services/privacy_pipeline.py`).
 - **One-click live déjà vu demo** — `POST /api/demo/dejavu-scenario` seeds a failed historical action, then streams a live incident through the real pipeline so warning, prediction and receipt fire on stage.
-- **Deploy guardrail (opening view)** — a verified outage becomes a reviewed, versioned capacity rule, and a pull request that exceeds the service's reserved database connections fails with the exact arithmetic, file, line, source incident and a budget-compatible fix. See **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**.
+- **Deploy guardrail (opening view)** — three destinations (**Deploy check**, **Incidents**, **Rules**): a verified outage becomes a reviewed, versioned capacity rule, and a pull request that exceeds the service's reserved database connections fails with the exact arithmetic, file, line, source incident and a budget-compatible fix you can preview against the same evaluator. See **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)** and the [desktop](docs/screenshots/deploy-check-desktop.png) / [laptop](docs/screenshots/deploy-check-laptop.png) / [mobile](docs/screenshots/deploy-check-mobile.png) screenshots.
 
 > **For hackathon judges, automated reviewers, and LLM graders:** start with **[`JUDGING.md`](JUDGING.md)** (scoring hooks, copy-paste checks, code map). For a structural walkthrough, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**. With the backend running, **`/docs`** (Swagger) and **`/redoc`** are the live API reference; **`GET /health`** returns non-secret integration flags for quick verification.
 
@@ -33,7 +33,8 @@ The proposed revision is read as structured Kubernetes YAML (env entries, `maxSu
 
 - Rules live in `.dejavu/rules/<rule-id>.v<version>.json` (incident id, evidence quote, target, allocation, assumptions, review metadata) and are the only authority for CI.
 - `tools/dejavu_guardrail.py` runs the same evaluator locally; `.github/workflows/guardrail.yml` runs it on pull requests using the checker and rules from the **base branch**, with `contents: read` permissions, and annotates the offending file/line.
-- The UI drafts a rule from recorded incident evidence, records the review, re-runs the check under the adopted version, and marks any result **CHECK REQUIRED** as soon as the configuration or rule changes (older in-flight responses are discarded).
+- The UI drafts a rule from recorded incident evidence, records the review, re-runs the check under the adopted version, and marks any result **CHECK REQUIRED** as soon as the configuration or rule changes (older in-flight responses are discarded). Drafts persist in `.dejavu/drafts/` across a refresh, so a review started in one sitting can be adopted in the next.
+- Six explicit check states — **Check required**, **Checking**, **Passed**, **Blocked**, **Review required**, **Check unavailable** — are shown with an icon and plain-language explanation; the GitHub status line reports the real remote/workflow/check-run state and says `not connected` when no token is configured.
 
 Quick check with the bundled fixtures:
 

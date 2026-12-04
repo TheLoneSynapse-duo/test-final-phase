@@ -91,7 +91,7 @@ curl -sf "http://127.0.0.1:8000/openapi.json" | grep -q openapi && echo "OK open
 
 ## Deploy guardrail — verify in 60 seconds
 
-One failure class is enforced end to end: **database pool demand exceeding a service's verified allocation during a Kubernetes rollout.** The opening view is the guardrail; the war room is one click away in the header.
+One failure class is enforced end to end: **database pool demand exceeding a service's verified allocation during a Kubernetes rollout.** The app has three destinations — **Deploy check** (opens first), **Incidents** (the war room) and **Rules** (adopted rules, drafts, version history).
 
 ```bash
 # failure: 17 peak pods × 15 = 255 against a 160-connection allocation
@@ -114,6 +114,11 @@ python tools/dejavu_guardrail.py check --rules .dejavu/rules \
 | Real pull-request enforcement | `.github/workflows/guardrail.yml` runs the base branch's checker and rules with `contents: read` and annotates file/line |
 | Failure is actionable | verdict carries the arithmetic, offending line, incident quote, a fitting pool size and a copyable local command |
 | Stale UI results are impossible | the verdict is bound to the evaluated input hash and rule version; edits flip it to **CHECK REQUIRED** and late responses are discarded |
+| Six explicit check states | `frontend/src/components/GuardrailCheck.jsx` (`CHECK_STATES`): required, checking, passed, blocked, review, unavailable — each with icon and plain-language explanation |
+| The fix is checkable, not advisory | **Preview suggested fix** edits the offending line and re-runs the same evaluator; the 160-connection allocation stays fixed and the suggestion is labelled by the constraint it satisfies |
+| Review survives a refresh | drafts are written to `.dejavu/drafts/`, listed by `GET /api/guardrails/rules`, and reloaded into Deploy check for adoption; identical drafts are reused instead of bumping a version |
+| GitHub status is honest | `GET /api/guardrails/integration` reports remote, HEAD, workflow presence and check-runs only when a token exists; otherwise `not connected` with the reason |
+| Verified in a browser | flows in `docs/GUARDRAIL.md` § "UI verification performed"; screenshots in `docs/screenshots/` |
 
 Setup, branch-protection steps and the two-minute demo: **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**. The bundled incident is labelled a demonstration fixture in both the API response and the UI.
 
@@ -123,7 +128,7 @@ Setup, branch-protection steps and the two-minute demo: **[`docs/GUARDRAIL.md`](
 - **Technical depth:** Clear separation of pipeline, memory, warnings, predictions, and transport; optional DPI proxy shows security awareness.
 - **Completeness:** UI + API + agents + Docker + migrations + judge docs.
 - **Impact:** Targets real on-call pain (fragmented context, late detection, post-mortem drag).
-- **Honesty:** 52 backend tests cover the guardrail math, review paths, embeddings, screenshot privacy and outcome classification; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
+- **Honesty:** 54 backend tests cover the guardrail math, review paths, draft reuse, embeddings, screenshot privacy and outcome classification; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
 
 ---
 

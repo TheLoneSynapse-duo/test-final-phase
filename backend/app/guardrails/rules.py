@@ -30,6 +30,14 @@ def default_rule_dir() -> Path:
     return Path(__file__).resolve().parents[3] / ".dejavu" / "rules"
 
 
+def default_draft_dir() -> Path:
+    """Drafts live beside the adopted rules but are never CI authority."""
+    override = os.environ.get("DEJAVU_DRAFT_DIR")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[3] / ".dejavu" / "drafts"
+
+
 def projects_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
@@ -97,7 +105,9 @@ def load_rules(directory: Optional[Path] = None) -> Tuple[List[LoadedRule], List
     rules: List[LoadedRule] = []
     issues: List[dict] = []
     if not directory.exists():
-        return rules, [{"code": "rule-dir-missing", "message": f"no rule directory at {directory}"}]
+        # An empty rules directory is a valid state (nothing adopted yet); the
+        # evaluator still refuses to produce a verdict without a usable rule.
+        return rules, []
 
     for path in sorted(directory.glob("*.json")):
         match = FILENAME_RE.match(path.name)
@@ -159,6 +169,7 @@ def summarise(loaded: LoadedRule) -> dict:
         "class": rule.get("class"),
         "target": rule.get("target"),
         "allocation": rule.get("allocation", {}).get("connections"),
+        "allocation_source": rule.get("allocation", {}).get("source"),
         "review": rule.get("review"),
         "incident": rule.get("incident"),
         "evidence": rule.get("evidence"),

@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Brain, AlertTriangle, CheckCircle, Clock, Zap, Activity, Image, Loader2,
   X, ChevronRight, MessageSquare, Monitor, Lightbulb, Eye, FileText, Download,
-  Database, Plus, Sparkles, ArrowRight, TrendingUp, Shield, Users, Play,
+  Database, Plus, Sparkles, ArrowRight, TrendingUp, Shield, ShieldCheck, Users, Play,
   Terminal, Radio, Flame, Network, GitBranch, ArrowUp
 } from 'lucide-react';
 import { incidentService, eventService, postmortemService, demoService, predictionService } from './services/api';
@@ -14,6 +14,7 @@ import ScreenFlash from './components/ScreenFlash';
 import PipelineStrip from './components/PipelineStrip';
 import CausalGraph from './components/CausalGraph';
 import GuardrailCheck from './components/GuardrailCheck';
+import RulesView from './components/RulesView';
 
 const typeConfig = {
   action: { icon: Zap, color: '#60a5fa', glow: 'rgba(59,130,246,0.35)', label: 'Action' },
@@ -53,8 +54,9 @@ export default function App() {
   const [postmortem, setPostmortem] = useState(null);
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('timeline');
-  // Add-on workspace: the PR guardrail opens first, the war-room engine is one click away.
-  const [view, setView] = useState('guardrail');
+  // Three destinations: the deploy check opens first, the war room and rules are one click away.
+  const [nav, setNav] = useState('deploy');
+  const [focusIncidentId, setFocusIncidentId] = useState(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [replaying, setReplaying] = useState(false);
@@ -459,19 +461,27 @@ export default function App() {
         <nav className="chassis-switch" aria-label="Workspace view">
           <button
             type="button"
-            onClick={() => setView('guardrail')}
-            className={`switch-btn ${view === 'guardrail' ? 'active' : ''}`}
-            aria-pressed={view === 'guardrail'}
+            onClick={() => setNav('deploy')}
+            className={`switch-btn ${nav === 'deploy' ? 'active' : ''}`}
+            aria-pressed={nav === 'deploy'}
           >
-            <Shield size={11} /> PR / Deploy Guardrail
+            <Shield size={11} /> Deploy check
           </button>
           <button
             type="button"
-            onClick={() => setView('engine')}
-            className={`switch-btn ${view === 'engine' ? 'active' : ''}`}
-            aria-pressed={view === 'engine'}
+            onClick={() => setNav('incidents')}
+            className={`switch-btn ${nav === 'incidents' ? 'active' : ''}`}
+            aria-pressed={nav === 'incidents'}
           >
-            <Radio size={11} /> Live War-Room Engine
+            <Radio size={11} /> Incidents
+          </button>
+          <button
+            type="button"
+            onClick={() => setNav('rules')}
+            className={`switch-btn ${nav === 'rules' ? 'active' : ''}`}
+            aria-pressed={nav === 'rules'}
+          >
+            <ShieldCheck size={11} /> Rules
           </button>
         </nav>
 
@@ -484,12 +494,18 @@ export default function App() {
         </div>
       </header>
 
-      {/* Kept mounted: an approved rule and an edited diff survive a view switch. */}
-      <div className="gr-mount" style={{ display: view === 'guardrail' ? 'flex' : 'none' }}>
-        <GuardrailCheck />
+      {/* Kept mounted: an edited configuration and an adopted rule survive navigation. */}
+      <div className="gr-mount" style={{ display: nav === 'deploy' ? 'flex' : 'none' }}>
+        <GuardrailCheck
+          focusIncidentId={focusIncidentId}
+          onClearFocus={() => setFocusIncidentId(null)}
+          onOpenIncidents={() => setNav('incidents')}
+        />
       </div>
 
-      {view === 'engine' && (currentIncident ? (boardMode ? (
+      {nav === 'rules' && <RulesView onOpenDeployCheck={() => setNav('deploy')} />}
+
+      {nav === 'incidents' && (currentIncident ? (boardMode ? (
         /* ── board mode: inside the processor ── */
         <div className="machine board">
           <main className="board">
@@ -705,6 +721,13 @@ export default function App() {
               <div className="engine-actions">
                 <button onClick={() => setActiveTab('graph')} className="hw-btn dark">
                   <Network size={12} /> Inspect causal graph
+                </button>
+                <button
+                  onClick={() => { setFocusIncidentId(currentIncident.id); setNav('deploy'); }}
+                  className="hw-btn"
+                  title="Draft a capacity rule from this incident's recorded evidence"
+                >
+                  <Shield size={12} /> Create draft rule
                 </button>
                 {currentIncident.status === 'active' && (
                   <button onClick={resolveIncident} disabled={loading} className="hw-btn danger">

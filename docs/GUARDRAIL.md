@@ -80,7 +80,37 @@ cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 cd frontend && npm install && npm run dev -- --host 127.0.0.1 --port 3000
 ```
 
-The guardrail is the default view; the war room is one click away in the header.
+The app has three destinations in the chassis header:
+
+| Destination | What it is for |
+| --- | --- |
+| **Deploy check** (opens first) | Evidence → rule → proposed configuration → verdict and next action |
+| **Incidents** | The existing war room: live timeline, causal graph, post-mortem; **Create draft rule** hands the selected incident to Deploy check |
+| **Rules** | Adopted rules, drafts awaiting review and the version history behind each limit |
+
+Deploy check always shows the selected service, environment, rule version and
+configuration revision together, and each verdict is one of six explicit states:
+
+| State | Meaning |
+| --- | --- |
+| **Check required** | The configuration changed since the last evaluation; the old verdict was discarded |
+| **Checking** | The evaluator is running on this exact revision |
+| **Passed** | Demand fits the allocation reserved for this service |
+| **Blocked** | Demand exceeds the allocation; the calculation and offending setting are shown |
+| **Review required** | An input cannot be established (unreviewed rule, `valueFrom` pool size, missing replicas…) |
+| **Check unavailable** | The guardrail API could not be reached; the entered content is kept and **Retry** re-runs it |
+
+Editing the configuration invalidates the previous verdict; editing the evidence,
+allocation or reviewer invalidates the recorded review, so a new draft version is
+required.
+
+GitHub status in the status bar comes from the real integration: the git origin,
+HEAD, whether `.github/workflows/guardrail.yml` is present, and the
+`capacity guardrail` check-runs for HEAD when `GITHUB_TOKEN` (with `checks:read`)
+is set. Without a token it says **GitHub · not connected** and explains why; it
+never shows a fabricated green check.
+
+![Deploy check, desktop](screenshots/deploy-check-desktop.png)
 
 ## Local CLI (same evaluator as the API)
 
@@ -129,25 +159,33 @@ verified locally against the same fixtures.
 
 ## Demonstration script (two minutes)
 
+The same sequence is in `README.md` and `JUDGING.md`, in the order the UI
+presents it. The three demonstration cases are labelled demo data in the UI:
+**Unsafe rollout**, **Corrected rollout**, **Missing evidence**.
+
 | Time | Action | What the judge sees |
 | --- | --- | --- |
-| 0:00 | Open `http://127.0.0.1:3000` (guardrail is the default view) | Stepper: incident → draft → adopt → PR check |
-| 0:15 | Left panel, incident dropdown stays on the demonstration fixture; click the **rollout** evidence row | The recorded rollout action: 13 replicas, maxSurge 4, pool 15 → 255 connections against 160 reserved |
-| 0:35 | Set **verified allocation** to `160`, press **Create draft rule** | Draft `checkout-db-pool-budget.v2.json` with incident id, evidence quote, target, allocation, assumptions; review pending |
-| 0:55 | Press **Review & adopt** | Rule adopted for this session with reviewer metadata and the exact `git add … && git commit` command; enforcement begins once merged to the base branch |
-| 1:05 | Fixture **1 · Unsafe rollout** | **FAIL**, `17 × 15 = 255 > 160, over by 95`, offending `value: "15"` on line 28, source incident quote, suggested `DB_POOL_SIZE: "9"`, copyable local command |
-| 1:30 | Show `.github/workflows/guardrail.yml` / run the CLI command from the card | Same math and same annotation locally; branch-protection steps make it a required merge gate |
-| 1:40 | Fixture **2 · Corrected deployment** | **PASS**, `17 × 9 = 153 <= 160, passes with 7 spare`, same rule v1 and same 160-connection allocation |
-| 1:50 | Edit `value: "9"` to anything else | Verdict flips to **CHECK REQUIRED** (the old green result is discarded), then **Run Guardrail Check** evaluates the new revision and shows its input hash |
+| 0:00 | Open `http://127.0.0.1:3000` | **Deploy check** with `checkout-api` · `prod` · rule `v1` · a configuration revision, the **Blocked** verdict and the calculation |
+| 0:10 | Point at the left panel | Incident title and date, the recorded rollout evidence (`13 replicas + maxSurge 4, DB_POOL_SIZE=15` → 255 connections), the 160-connection allocation and its source, rule v1 **reviewed**, working **Read incident** / **Open in Incidents** links |
+| 0:25 | Point at the right panel | `17 × 15 = 255 > 160, over by 95`, offending `value: "15"` on line 21, **Fits this allocation: DB_POOL_SIZE "9"** → `17 × 9 = 153 <= 160, passes with 7 spare`, assumptions and the copyable CLI command |
+| 0:40 | Press **Preview suggested fix** | The editor's line 21 changes to `value: "9"` and the *same* evaluator re-runs: **Passed**, allocation still 160. **Keep correction** keeps it; **Discard** restores the original and re-checks |
+| 0:55 | Press **Reset demo** | Back to the unsafe rollout, **Blocked** |
+| 1:05 | Change **Allocation** to `160` if needed and press **Create draft rule** | Draft `checkout-db-pool-budget.v2.json` written to `.dejavu/drafts/`, shown as *awaiting review*; pressing it again reuses that draft instead of inventing a version |
+| 1:20 | Press **Review & adopt** | Rule v2 becomes active with reviewer metadata and the exact `git add … && git commit` command; the check re-runs under v2 and is still **Blocked** for the unsafe file |
+| 1:35 | Open **Rules** | v2 *Active rule*, v1 *Superseded*, the evidence quote, allocation and capacity assumptions, and the change from v1 (allocation unchanged; reviewers changed) |
+| 1:45 | Back to Deploy check, choose **Missing evidence** | **Review required** — `DB_POOL_SIZE comes from valueFrom (ConfigMap/Secret)`, an input the checker refuses to guess |
+| 1:55 | Run the CLI command printed in the result panel | `FAIL 17 × 15 = 255 > 160, over by 95` — same evaluator, same rule file, exit code 1 |
 
-The capacity budget is unchanged between the failing and passing versions: only
-the pool setting moves, from 15 to 9.
+The 160-connection allocation never moves between the failing and passing
+versions: only the pool setting moves, from 15 to 9. `demo/checkout-api/unsafe/deployment.yaml`
+has the same setting on line 28; the inline demonstration file in the editor
+shows it on line 21.
 
 ## Verification performed
 
 ```bash
-PYTHONIOENCODING=utf-8 python -m pytest backend/tests -q      # 52 passed
-cd frontend && npm run build                                  # exit 0
+PYTHONIOENCODING=utf-8 python -m pytest backend/tests -q      # 54 passed
+cd frontend && npm run build                                  # exit 0 (vite build)
 python -m py_compile backend/app/guardrails/*.py backend/app/routes/guardrails.py tools/dejavu_guardrail.py
 python tools/dejavu_guardrail.py check …                      # exit 1 unsafe / exit 0 fixed
 ```
@@ -158,6 +196,25 @@ entries, ordinary env syntax, replica-only diffs inheriting the pool, wrong
 service/namespace, external configuration, near-limit pass, exact boundary,
 unsafe edit after a PASS, draft/unreviewed rules, unrendered Helm, and twelve
 held-out configurations with hand-computed expectations.
+
+## UI verification performed
+
+Driven through the running app in a real browser (1440 × 900, 1055 × 900 and
+390 × 844 viewports), against the local API:
+
+- Blocked → **Preview suggested fix** → Passed (`17 × 9 = 153`) → **Keep correction**; allocation unchanged.
+- **Discard** restores the previous file and re-checks; **Reset demo** restores the unsafe case.
+- Editing the file after a PASS flips the verdict to **Check required** with the old result discarded.
+- Creating a draft twice reuses `checkout-db-pool-budget.v2.json`; **Refresh** keeps the draft reviewable and the Rules tab shows *Awaiting review* → after adoption *Active rule* + *Superseded* v1.
+- Stopping the API turns the verdict into **Check unavailable** with the file intact and a **Retry** that recovers.
+- A deliberately delayed older `evaluate` response (slow first request, fast second) is discarded: the UI keeps the newer verdict.
+- **Missing evidence** returns **Review required** with `referenced-pool-setting`.
+- No uncaught browser exceptions; the only failed request is `GET /api/postmortems/incident/{id}` (404) for an incident with no stored post-mortem.
+
+Screenshots: `docs/screenshots/deploy-check-desktop.png` (three-panel layout),
+`deploy-check-laptop.png` (1055 px) and `deploy-check-mobile.png` (390 px). The
+desktop capture is scaled to fit the capture pane; the 1440-wide layout itself was
+verified by panel geometry (columns 433 / 505 / 433 px).
 
 ## Known limits
 
