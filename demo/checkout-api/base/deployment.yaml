@@ -1,0 +1,31 @@
+# Base revision on main — v2.13.2, the capacity the service was last verified at.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+  labels:
+    app: checkout-api
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.13.2
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              value: "10"
+          resources:
+            limits:
+              memory: 512Mi

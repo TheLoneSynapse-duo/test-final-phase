@@ -1,0 +1,31 @@
+# Same rollout, budget-compatible pool: 17 peak pods × 9 = 153 ≤ 160.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+  labels:
+    app: checkout-api
+spec:
+  replicas: 13
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 4
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.14.0
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              value: "9"
+          resources:
+            limits:
+              memory: 512Mi

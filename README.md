@@ -14,8 +14,36 @@ DejaVu Ops ingests signals from Slack and the engineer's screen, redacts sensiti
 - **Cross-incident memory** — Gemini embeddings in Supabase `pgvector` let a live action be matched against what happened last time (`backend/app/services/incident_memory.py`, `warning_system.py`).
 - **Local OCR + Presidio privacy pipeline** — screen text is OCR'd and redacted locally before anything reaches the model (`backend/app/services/privacy_pipeline.py`).
 - **One-click live déjà vu demo** — `POST /api/demo/dejavu-scenario` seeds a failed historical action, then streams a live incident through the real pipeline so warning, prediction and receipt fire on stage.
+- **Deploy guardrail (opening view)** — a verified outage becomes a reviewed, versioned capacity rule, and a pull request that exceeds the service's reserved database connections fails with the exact arithmetic, file, line, source incident and a budget-compatible fix. See **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**.
 
 > **For hackathon judges, automated reviewers, and LLM graders:** start with **[`JUDGING.md`](JUDGING.md)** (scoring hooks, copy-paste checks, code map). For a structural walkthrough, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**. With the backend running, **`/docs`** (Swagger) and **`/redoc`** are the live API reference; **`GET /health`** returns non-secret integration flags for quick verification.
+
+## Deploy guardrail
+
+The default view turns incident evidence into enforcement for one failure class:
+**database pool demand exceeding a service's verified connection allocation during a Kubernetes rollout.**
+
+```
+planned pods = replicas + rollout surge (integer, or ceil(replicas × maxSurge%), default 25%)
+demand       = planned pods × container DB_POOL_SIZE
+verdict      = PASS when demand ≤ the allocation reserved for this service
+```
+
+The proposed revision is read as structured Kubernetes YAML (env entries, `maxSurge`, replicas, namespace/deployment/container), never as free text. Anything the checker cannot establish — a missing allocation, a draft or unreviewed rule, a `valueFrom` pool size, duplicate keys, an unrendered Helm template, the wrong service — becomes **REVIEW REQUIRED**, never an invented number.
+
+- Rules live in `.dejavu/rules/<rule-id>.v<version>.json` (incident id, evidence quote, target, allocation, assumptions, review metadata) and are the only authority for CI.
+- `tools/dejavu_guardrail.py` runs the same evaluator locally; `.github/workflows/guardrail.yml` runs it on pull requests using the checker and rules from the **base branch**, with `contents: read` permissions, and annotates the offending file/line.
+- The UI drafts a rule from recorded incident evidence, records the review, re-runs the check under the adopted version, and marks any result **CHECK REQUIRED** as soon as the configuration or rule changes (older in-flight responses are discarded).
+
+Quick check with the bundled fixtures:
+
+```bash
+python tools/dejavu_guardrail.py check --rules .dejavu/rules \
+  --rule checkout-db-pool-budget --head demo/checkout-api/unsafe --path deployment.yaml
+# FAIL 17 × 15 = 255 > 160, over by 95 · DB_POOL_SIZE on line 28 · suggest "9"
+```
+
+Setup, the rule schema, branch-protection steps, the two-minute demonstration and the exact verification run are in **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**.
 
 ## Integrations
 
@@ -83,6 +111,7 @@ DejaVu Ops ingests signals from Slack and the engineer's screen, redacts sensiti
 | Credentials, API keys | No |
 | Customer PII | No |
 | Redacted/sanitized image | Yes (Gemini only) |
+| Raw screenshot when redaction yields nothing | No — the capture is dropped instead of retried |
 | Slack messages | Yes (Gemini, per Slack agreements) |
 
 ## Quick Start

@@ -1,47 +1,67 @@
-import google.generativeai as genai
-from typing import List
-import logging
+"""Embeddings for incident memory.
+
+`gemini-embedding-exp-03-07` was retired by Google on 2025-08-14; this service
+now calls `gemini-embedding-001`, which is generally available, supports
+`output_dimensionality`, and is scheduled for shutdown no sooner than May 2028
+(https://ai.google.dev/gemini-api/docs/deprecations).
+
+Storage stays at `settings.EMBEDDING_DIMENSION` (768) so existing pgvector rows
+keep working; `output_dimensionality` asks the model for exactly that width.
+When the API is unavailable the service degrades to a *lexical* hashing
+embedding and says so — it never fabricates a pseudorandom vector that would
+look like real semantic similarity.
+"""
+
 import hashlib
+import logging
 import math
-import random
+import re
+from typing import Dict, List, Optional
+
+import google.generativeai as genai
 
 from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-EMBEDDING_PROMPT_TEMPLATE = """Generate a semantic embedding for the following incident event text.
-Focus on the technical content, actions taken, and outcomes described.
+# Retired: gemini-embedding-exp-03-07 (shut down 2025-08-14).
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 
-Text: {text}"""
+_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+MODE_API = "gemini-embedding-001"
+MODE_LEXICAL = "lexical-fallback (not semantic: verify retrieval manually)"
 
 
 class EmbeddingService:
-    def __init__(self):
+    def __init__(self, model: Optional[str] = None):
         genai.configure(api_key=settings.GEMINI_API_KEY)
+        self.model = model or getattr(settings, "GEMINI_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+        self.mode = "not-used-yet"
         self._logged_fallback_warning = False
 
-    async def get_embedding(self, text: str) -> List[float]:
+    async def get_embedding(self, text: str, task_type: str = "retrieval_document") -> List[float]:
+        if not (text or "").strip():
+            return self._get_zero_embedding()
         try:
             result = genai.embed_content(
-                model="gemini-embedding-exp-03-07",
+                model=self.model,
                 content=text,
-                task_type="retrieval_document",
+                task_type=task_type,
+                output_dimensionality=settings.EMBEDDING_DIMENSION,
             )
+            self.mode = MODE_API
             return self._normalize_embedding(result["embedding"])
         except Exception as e:
             self._log_fallback_once(e)
-            return self._deterministic_embedding(text)
+            self.mode = MODE_LEXICAL
+            return self._lexical_embedding(text)
 
-    async def get_batch_embeddings(self, texts: List[str]) -> List[List[float]]:
-        try:
-            embeddings = []
-            for text in texts:
-                embedding = await self.get_embedding(text)
-                embeddings.append(embedding)
-            return embeddings
-        except Exception as e:
-            logger.error(f"Batch embedding generation failed: {e}")
-            return [self._get_zero_embedding() for _ in texts]
+    async def get_batch_embeddings(self, texts: List[str], task_type: str = "retrieval_document") -> List[List[float]]:
+        embeddings = []
+        for text in texts:
+            embeddings.append(await self.get_embedding(text, task_type=task_type))
+        return embeddings
 
     def _get_zero_embedding(self) -> List[float]:
         return [0.0] * settings.EMBEDDING_DIMENSION
@@ -57,25 +77,35 @@ class EmbeddingService:
             return embedding[:target]
         return embedding + ([0.0] * (target - len(embedding)))
 
-    def _deterministic_embedding(self, text: str) -> List[float]:
+    def _lexical_embedding(self, text: str) -> List[float]:
+        """Deterministic bag-of-tokens hashing, L2-normalised.
+
+        This is a lexical match: it keeps incident wording searchable when the
+        embedding API is down, and it is labelled as such instead of pretending
+        to be a semantic vector.
+        """
         target = settings.EMBEDDING_DIMENSION
-        if not text:
+        counts: Dict[int, float] = {}
+        for token in _TOKEN_RE.findall(text.lower()):
+            index = int(hashlib.sha256(token.encode("utf-8")).hexdigest()[:8], 16) % target
+            counts[index] = counts.get(index, 0.0) + 1.0
+
+        if not counts:
             return self._get_zero_embedding()
 
-        seed = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
-        rng = random.Random(seed)
-        vector = [rng.uniform(-1.0, 1.0) for _ in range(target)]
-
-        norm = math.sqrt(sum(x * x for x in vector))
-        if norm == 0:
-            return self._get_zero_embedding()
-        return [x / norm for x in vector]
+        norm = math.sqrt(sum(value * value for value in counts.values())) or 1.0
+        vector = [0.0] * target
+        for index, value in counts.items():
+            vector[index] = value / norm
+        return vector
 
     def _log_fallback_once(self, error: Exception) -> None:
         if self._logged_fallback_warning:
             return
         self._logged_fallback_warning = True
         logger.warning(
-            "Embedding API unavailable (%s). Falling back to deterministic local embeddings.",
-            str(error),
+            "Embedding API unavailable with %s (%s). Retrieval now uses a labelled lexical "
+            "fallback, not semantic similarity.",
+            self.model,
+            error,
         )

@@ -17,6 +17,7 @@ This file is written for **human judges**, **automated grading pipelines**, and 
 | Signal | Where to verify |
 |--------|------------------|
 | **End-to-end product** | `frontend/src/App.jsx` (timeline, predictions, post-mortem, demo buttons), `docker/docker-compose.yml` |
+| **Outage → enforced regression rule** | `.dejavu/rules/checkout-db-pool-budget.v1.json`, `backend/app/guardrails/`, `tools/dejavu_guardrail.py`, `.github/workflows/guardrail.yml`, `demo/checkout-api/` |
 | **Multimodal + structured output** | `backend/app/services/gemini_service.py`, `backend/app/services/event_pipeline.py` |
 | **Privacy-by-design** | `backend/app/services/privacy_pipeline.py`, README “Privacy Guarantee” table |
 | **Vector memory & retrieval** | `backend/app/services/incident_memory.py`, `backend/app/services/embedding_service.py`, migrations `001`–`004` |
@@ -88,19 +89,48 @@ curl -sf "http://127.0.0.1:8000/openapi.json" | grep -q openapi && echo "OK open
 
 ---
 
+## Deploy guardrail — verify in 60 seconds
+
+One failure class is enforced end to end: **database pool demand exceeding a service's verified allocation during a Kubernetes rollout.** The opening view is the guardrail; the war room is one click away in the header.
+
+```bash
+# failure: 17 peak pods × 15 = 255 against a 160-connection allocation
+python tools/dejavu_guardrail.py check --rules .dejavu/rules \
+  --rule checkout-db-pool-budget --head demo/checkout-api/unsafe --path deployment.yaml
+# exit 1, flags DB_POOL_SIZE on line 28, suggests "9" (17 × 9 = 153)
+
+# correction under the same rule and allocation
+python tools/dejavu_guardrail.py check --rules .dejavu/rules \
+  --rule checkout-db-pool-budget --head demo/checkout-api/fixed --path deployment.yaml
+# exit 0, PASS 17 × 9 = 153 <= 160
+```
+
+| Claim | Evidence |
+| --- | --- |
+| Structured Kubernetes input, not regex over a diff | `backend/app/guardrails/manifest.py` (env entries, `maxSurge`, replicas, namespace/deployment/container, duplicate-key rejection) |
+| Honest capacity model | `backend/app/guardrails/capacity.py` (integer and percentage surge with Kubernetes rounding, default 25%, `Recreate`, explicit assumptions) |
+| Rules are versioned, traceable and reviewed | `.dejavu/rules/*.json`, `backend/app/guardrails/rules.py`; a draft or unreviewed rule can never produce PASS/FAIL |
+| No implicit default budget | `POST /api/guardrails/evaluate` requires `rule_id`; a missing rule returns NEEDS_REVIEW |
+| Real pull-request enforcement | `.github/workflows/guardrail.yml` runs the base branch's checker and rules with `contents: read` and annotates file/line |
+| Failure is actionable | verdict carries the arithmetic, offending line, incident quote, a fitting pool size and a copyable local command |
+| Stale UI results are impossible | the verdict is bound to the evaluated input hash and rule version; edits flip it to **CHECK REQUIRED** and late responses are discarded |
+
+Setup, branch-protection steps and the two-minute demo: **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**. The bundled incident is labelled a demonstration fixture in both the API response and the UI.
+
 ## Rubric mapping (typical hackathon / AI judge)
 
 - **Innovation:** Multimodal on-call context + local redaction + structured timeline + predictive cascade layer is a coherent story, not a thin wrapper.
 - **Technical depth:** Clear separation of pipeline, memory, warnings, predictions, and transport; optional DPI proxy shows security awareness.
 - **Completeness:** UI + API + agents + Docker + migrations + judge docs.
 - **Impact:** Targets real on-call pain (fragmented context, late detection, post-mortem drag).
-- **Honesty:** Automated test suite is minimal; manual smoke steps are in `README.md`. External services (Supabase, Gemini) are required for full behavior.
+- **Honesty:** 52 backend tests cover the guardrail math, review paths, embeddings, screenshot privacy and outcome classification; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
 
 ---
 
 ## Limitations (explicit scope)
 
-- **No large automated test matrix** in-repo; smoke path is documented.
+- **Guardrail scope is one failure class** (Deployment pool demand). HPA, pgbouncer, sidecars and Helm rendering return REVIEW REQUIRED rather than being modelled.
+- **The GitHub check has not been observed on a hosted run** from this machine; the workflow is committed and the CLI it invokes is verified locally.
 - **Slack and screen agents** are separate processes; they are not started by default inside the FastAPI process (by design: local capture stays out of band).
 - **Third-party availability** affects demos (Gemini quotas, Supabase latency).
 

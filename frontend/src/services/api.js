@@ -57,8 +57,13 @@ export const predictionService = {
 };
 
 export const guardrailService = {
+  rules: async () => (await api.get('/guardrails/rules')).data,
+  rule: async (ruleId, version = null) =>
+    (await api.get(`/guardrails/rules/${ruleId}`, { params: version ? { version } : {} })).data,
+  demoIncident: async () => (await api.get('/guardrails/incidents/demo')).data,
+  draft: async (payload) => (await api.post('/guardrails/rules/draft', payload)).data,
+  adopt: async (payload) => (await api.post('/guardrails/rules/adopt', payload)).data,
   extract: async (payload) => (await api.post('/guardrails/extract', payload)).data,
-  approve: async (payload) => (await api.post('/guardrails/approve', payload)).data,
   evaluate: async (payload) => (await api.post('/guardrails/evaluate', payload)).data,
 };
 
