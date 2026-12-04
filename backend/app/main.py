@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 
 from .config import settings
-from .routes import incidents, events, postmortems, websocket, demo, predictions
+from .routes import incidents, events, postmortems, websocket, demo, predictions, guardrails
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -34,6 +34,10 @@ OPENAPI_TAGS = [
     {
         "name": "predictions",
         "description": "Cascade-style failure predictions with optional outcome tracking for calibration.",
+    },
+    {
+        "name": "guardrails",
+        "description": "Pre-merge guardrail: extract a hard limit from a past outage, approve it, and deterministically evaluate a proposed deploy against it.",
     },
     {
         "name": "demo",
@@ -77,6 +81,7 @@ app.include_router(incidents.router)
 app.include_router(events.router)
 app.include_router(postmortems.router)
 app.include_router(predictions.router)
+app.include_router(guardrails.router)
 app.include_router(websocket.router)
 app.include_router(demo.router)
 

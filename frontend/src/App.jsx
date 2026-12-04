@@ -13,6 +13,7 @@ import PredictionModal from './components/PredictionModal';
 import ScreenFlash from './components/ScreenFlash';
 import PipelineStrip from './components/PipelineStrip';
 import CausalGraph from './components/CausalGraph';
+import GuardrailCheck from './components/GuardrailCheck';
 
 const typeConfig = {
   action: { icon: Zap, color: '#60a5fa', glow: 'rgba(59,130,246,0.35)', label: 'Action' },
@@ -52,6 +53,8 @@ export default function App() {
   const [postmortem, setPostmortem] = useState(null);
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('timeline');
+  // Add-on workspace: the PR guardrail opens first, the war-room engine is one click away.
+  const [view, setView] = useState('guardrail');
   const [showNewModal, setShowNewModal] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [replaying, setReplaying] = useState(false);
@@ -453,6 +456,25 @@ export default function App() {
           {[...Array(9)].map((_, i) => <span key={i} />)}
         </div>
 
+        <nav className="chassis-switch" aria-label="Workspace view">
+          <button
+            type="button"
+            onClick={() => setView('guardrail')}
+            className={`switch-btn ${view === 'guardrail' ? 'active' : ''}`}
+            aria-pressed={view === 'guardrail'}
+          >
+            <Shield size={11} /> PR / Deploy Guardrail
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('engine')}
+            className={`switch-btn ${view === 'engine' ? 'active' : ''}`}
+            aria-pressed={view === 'engine'}
+          >
+            <Radio size={11} /> Live War-Room Engine
+          </button>
+        </nav>
+
         <div className="chassis-status">
           <span className="mono-tag">
             <span className={`led ${severity === 'CRITICAL' ? 'crit' : severity === 'WARNING' ? 'warn' : severity === 'RESOLVED' ? 'ok' : ''}`} />
@@ -462,7 +484,12 @@ export default function App() {
         </div>
       </header>
 
-      {currentIncident ? (boardMode ? (
+      {/* Kept mounted: an approved rule and an edited diff survive a view switch. */}
+      <div className="gr-mount" style={{ display: view === 'guardrail' ? 'flex' : 'none' }}>
+        <GuardrailCheck />
+      </div>
+
+      {view === 'engine' && (currentIncident ? (boardMode ? (
         /* ── board mode: inside the processor ── */
         <div className="machine board">
           <main className="board">
@@ -831,7 +858,7 @@ export default function App() {
         <div className="machine machine-empty">
           <EmptyState onNew={() => setShowNewModal(true)} onSeed={seedDemo} onReplay={startReplay} seeding={seeding} replaying={replaying} />
         </div>
-      )}
+      ))}
 
       {/* Footer credit */}
       <footer className="app-footer font-mono">

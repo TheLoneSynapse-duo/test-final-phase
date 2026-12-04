@@ -7,6 +7,7 @@ from ..config import settings
 from ..models.event import Event, EventType, EventSource
 from .incident_memory import IncidentMemory
 from .gemini_service import GeminiService
+from .outcome_classification import is_negative_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -264,16 +265,9 @@ class WarningSystem:
             return None
 
     def _is_negative_outcome(self, outcome: str) -> bool:
-        negative = [
-            "failed", "failure", "error", "rolled back", "rollback",
-            "no effect", "no change", "worsened", "degraded", "crashed",
-            "timeout", "rejected", "unsuccessful", "broken", "didn't work",
-            "still down", "still failing", "made it worse", "didn't fix",
-            "no improvement", "same issue", "still broken", "not working",
-            "unresponsive", "hung", "stuck", "leaking", "outage", "retry storm",
-        ]
-        outcome_lower = outcome.lower()
-        return any(word in outcome_lower for word in negative)
+        # Positive resolution evidence ("error rate returned to zero") is never
+        # treated as a negative outcome, even though it mentions "error".
+        return is_negative_outcome(outcome)
 
     def _text_similarity(self, a: str, b: str) -> float:
         a_lower = (a or "").lower().strip()

@@ -8,6 +8,7 @@ import re
 from ..config import settings
 from ..models.incident import Incident, IncidentCreate, IncidentUpdate, IncidentStatus
 from ..models.event import Event, EventCreate, EventType, EventSource
+from .outcome_classification import is_negative_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -410,16 +411,9 @@ class IncidentMemory:
         return None
 
     def _is_negative_outcome(self, outcome: str) -> bool:
-        negative = [
-            "failed", "failure", "error", "rolled back", "rollback",
-            "no effect", "no change", "worsened", "degraded", "crashed",
-            "timeout", "rejected", "unsuccessful", "broken", "didn't work",
-            "still down", "still failing", "made it worse", "didn't fix",
-            "no improvement", "same issue", "still broken", "not working",
-            "outage", "retry storm",
-        ]
-        outcome_lower = outcome.lower()
-        return any(word in outcome_lower for word in negative)
+        # Shared classifier: "error rate returned to zero" is a positive
+        # resolution, not a failure, so recovery never reads as harm.
+        return is_negative_outcome(outcome)
 
     def _to_datetime(self, value: Any) -> datetime:
         if isinstance(value, datetime):

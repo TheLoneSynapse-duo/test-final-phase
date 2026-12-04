@@ -56,6 +56,12 @@ export const predictionService = {
   },
 };
 
+export const guardrailService = {
+  extract: async (payload) => (await api.post('/guardrails/extract', payload)).data,
+  approve: async (payload) => (await api.post('/guardrails/approve', payload)).data,
+  evaluate: async (payload) => (await api.post('/guardrails/evaluate', payload)).data,
+};
+
 export const demoService = {
   seed: async () => (await api.post('/demo/seed')).data,
   seedWarnings: async () => (await api.post('/demo/seed-warnings')).data,
