@@ -46,6 +46,7 @@ class EventPipeline:
 
             events = []
             warnings = []
+            experience_warnings = []
             co_responder = None
 
             for extraction in extractions:
@@ -67,6 +68,7 @@ class EventPipeline:
 
                 if event.type == EventType.ACTION:
                     all_events = await self.memory.get_events(incident_id)
+                    experience_warnings.extend(await self._experience_advice(incident_id, event, all_events))
                     warning = await self.warning_system.check_for_warnings(event, all_events)
                     if warning:
                         warnings.append(warning)
@@ -89,6 +91,7 @@ class EventPipeline:
                 "events": events,
                 "warnings": warnings,
                 "co_responder": co_responder,
+                "experience_warnings": experience_warnings,
             }
 
         except Exception as e:
@@ -113,6 +116,7 @@ class EventPipeline:
         try:
             events = []
             warnings = []
+            experience_warnings = []
             co_responder = None
 
             event = await self.memory.create_event({
@@ -129,6 +133,7 @@ class EventPipeline:
 
             if event.type == EventType.ACTION:
                 all_events = await self.memory.get_events(incident_id)
+                experience_warnings.extend(await self._experience_advice(incident_id, event, all_events))
                 warning = await self.warning_system.check_for_warnings(event, all_events)
                 if warning:
                     warnings.append(warning)
@@ -151,6 +156,7 @@ class EventPipeline:
                 "events": events,
                 "warnings": warnings,
                 "co_responder": co_responder,
+                "experience_warnings": experience_warnings,
             }
 
         except Exception as e:
@@ -194,6 +200,42 @@ class EventPipeline:
             actor=actor or "screen-ocr",
         )
         return {**result, "error": None}
+
+    async def _experience_advice(self, incident_id, event, all_events):
+        # Advisory outages must not discard the incident event or existing warnings.
+        try:
+            from ..routes.experiences import _get_advisor
+            advisor = await _get_advisor()
+            matches = await advisor.match(incident_id, event.content, [
+                e.content for e in all_events if e.type == EventType.OBSERVATION
+            ])
+            for warning in matches:
+                await ws_manager.broadcast_to_incident(str(incident_id), {
+                    "type": "experience_warning", "data": warning,
+                })
+                # Existing incident-channel integration; durable advice remains in the API
+                # even if this best-effort channel delivery fails.
+                def escape(value):
+                    return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                source = warning["source"]
+                message = (f"Reviewed lesson (advisory only): {escape(warning['title'])}\n"
+                           f"Scope: {escape(warning['service'])}/{escape(warning['environment'])}\n"
+                           f"Why: {escape(', '.join(warning['matched_terms']))} ({escape(warning['match_mode'])})\n"
+                           f"Evidence: {escape(warning['evidence'])}\n"
+                           f"Recorded resolution: {escape(warning['resolution'])}\n"
+                           f"Checks: {escape('; '.join(warning['prevention_checklist']))}\n"
+                           f"Source: {escape(source.get('author'))} — {escape(source.get('original_url') or source.get('reference'))}")
+                try:
+                    await self._post_warning_to_slack(message[:3500])
+                except Exception:
+                    logger.warning("Experience advice channel delivery failed")
+            return matches
+        except Exception:
+            logger.exception("Experience advisor unavailable; incident recording continues")
+            await ws_manager.broadcast_to_incident(str(incident_id), {
+                "type": "experience_advisor_status", "data": {"incident_id": str(incident_id), "error": "Lesson matching unavailable; check advisor storage"},
+            })
+            return []
 
     async def _handle_warning(self, incident_id: UUID, warning: dict):
         try:

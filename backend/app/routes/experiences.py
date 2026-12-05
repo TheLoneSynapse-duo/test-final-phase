@@ -6,9 +6,14 @@ import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Header
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from uuid import UUID
+from typing import Literal
+import hmac
+from app.config import settings
+from app.services.experience_advisor import ExperienceAdvisor
 
 from app.guardrails.rules import (
     build_draft, default_draft_dir, default_rule_dir, load_rules, save_rule, validate_rule,
@@ -42,7 +47,7 @@ class ExperienceRoute(APIRoute):
                 logger.error("Experience storage unavailable: %s", exc)
                 raise HTTPException(
                     status_code=503,
-                    detail="Experience storage is unavailable. Check the database connection and apply migrations 006 and 007.",
+                    detail="Experience storage is unavailable. Check the database connection and apply migrations 006, 007 and 009.",
                 ) from exc
 
         return storage_errors
@@ -52,6 +57,7 @@ router = APIRouter(prefix="/api/experiences", tags=["experiences"], route_class=
 
 # Module-level library instance (uses Supabase when configured)
 _library = ExperienceLibrary()
+_advisor = ExperienceAdvisor(_library)
 
 # Seed demo experiences on first access
 _seed_done = False
@@ -68,6 +74,86 @@ async def _get_library() -> ExperienceLibrary:
                 await seed_demo_experiences(_library)
                 _seed_done = True
     return _library
+
+
+async def _get_advisor():
+    library = await _get_library()
+    _advisor.library = library
+    return _advisor
+
+
+class LessonReview(BaseModel):
+    reviewer: str = Field(min_length=2, max_length=80)
+    service: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9._-]+$")
+    environment: str = Field(min_length=1, max_length=60, pattern=r"^[a-zA-Z0-9._-]+$")
+    approved: bool
+    notes: str = Field(default="", max_length=1000)
+
+
+class AdvisorContext(BaseModel):
+    service: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9._-]+$")
+    environment: str = Field(min_length=1, max_length=60, pattern=r"^[a-zA-Z0-9._-]+$")
+    technology_tags: List[str] = Field(default_factory=list, max_length=20)
+    enabled: bool = True
+
+
+class AdvisorFeedback(BaseModel):
+    value: Literal["useful", "irrelevant"]
+
+
+@router.get("/advisor/incidents/{incident_id}/context")
+async def advisor_context(incident_id: UUID):
+    return await (await _get_advisor()).context(incident_id)
+
+
+@router.put("/advisor/incidents/{incident_id}/context")
+async def save_advisor_context(incident_id: UUID, payload: AdvisorContext):
+    data = payload.model_dump()
+    data["service"] = data["service"].lower()
+    data["environment"] = data["environment"].lower()
+    data["technology_tags"] = [tag.strip().lower()[:80] for tag in data["technology_tags"] if tag.strip()]
+    return await (await _get_advisor()).context(incident_id, data)
+
+
+@router.get("/advisor/incidents/{incident_id}/warnings")
+async def advisor_warnings(incident_id: UUID):
+    return await (await _get_advisor()).warnings(incident_id)
+
+
+@router.post("/advisor/warnings/{warning_id}/feedback")
+async def advisor_feedback(warning_id: UUID, payload: AdvisorFeedback):
+    try:
+        return await (await _get_advisor()).feedback(warning_id, payload.value)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/{experience_id}/review")
+async def get_lesson_review(experience_id: str):
+    advisor = await _get_advisor()
+    if not await advisor.library.get_experience(experience_id):
+        raise HTTPException(404, "Experience not found")
+    return await advisor.get_review(experience_id)
+
+
+@router.put("/{experience_id}/review")
+async def review_lesson(experience_id: str, payload: LessonReview,
+                        x_experience_review_key: Optional[str] = Header(default=None)):
+    if not settings.EXPERIENCE_REVIEW_SECRET:
+        raise HTTPException(503, "Set EXPERIENCE_REVIEW_SECRET on the backend to enable workspace review")
+    if not x_experience_review_key or not hmac.compare_digest(
+        x_experience_review_key.encode(), settings.EXPERIENCE_REVIEW_SECRET.encode(),
+    ):
+        raise HTTPException(403, "Invalid workspace review key")
+    try:
+        return await (await _get_advisor()).review(
+            experience_id, payload.reviewer.strip(), payload.service.lower(),
+            payload.environment.lower(), payload.approved, payload.notes.strip(),
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 # ── exercise state persistence (in-memory, for the interactive exercise API) ──

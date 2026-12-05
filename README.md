@@ -157,6 +157,7 @@ cd dejavu-ops
    | 6 | `backend/migrations/006_experiences.sql` |
    | 7 | `backend/migrations/007_experience_practice.sql` |
    | 8 | `backend/migrations/008_notification_claims.sql` |
+   | 9 | `backend/migrations/009_experience_advisor.sql` |
 
    Skipping or reordering migrations will cause schema errors at runtime.
 
@@ -333,6 +334,7 @@ With backend and frontend running, and Supabase migrations applied:
 | `SUPABASE_URL` | Supabase project URL |
 | `SUPABASE_KEY` | Supabase anon key |
 | `SUPABASE_SERVICE_KEY` | Supabase service role key (server-side operations) |
+| `EXPERIENCE_REVIEW_SECRET` | Separate workspace key required to approve/revoke lessons for live advice; keep it out of frontend environment variables |
 | `SLACK_BOT_TOKEN` | Slack bot OAuth token |
 | `SLACK_APP_TOKEN` | Slack app-level token |
 | `SLACK_SIGNING_SECRET` | Slack signing secret |
@@ -340,6 +342,20 @@ With backend and frontend running, and Supabase migrations applied:
 | `SCREEN_CAPTURE_ENABLED` | Enable screen capture (true/false) |
 | `SCREEN_CAPTURE_INTERVAL` | Capture interval in seconds |
 | `WARNING_SIMILARITY_THRESHOLD` | Similarity threshold for warnings (0-1) |
+
+## Reviewed incident companion
+
+The Experience Library now feeds reviewed lessons into **new action events** in the incident pipeline, including Slack/text ingestion and the explicit demo event path. Advice includes the original attribution, evidence, recorded resolution, prevention checklist, reviewer and matching terms. It is a retrieval aid, not proof that an action will fail, and never creates or adopts an executable deployment rule automatically.
+
+1. Apply migrations through `009_experience_advisor.sql`. Configure the backend `SUPABASE_SERVICE_KEY` (the new tables deny browser/anon access) and a separate random `EXPERIENCE_REVIEW_SECRET`.
+2. Open a lesson in **Experiences → Use in live incidents**. Review its source and evidence, enter an explicit service/environment and reviewer label, and approve using the workspace review key. The key is not stored in browser storage or returned by the API. The label is attribution; this prototype does not authenticate individual reviewer identities.
+3. Open an incident and save its **Incident companion** scope, optionally including technology tags. Only subsequent action events are matched. Imported or seeded demo lessons start unapproved; an imported `verified` flag grants no authority.
+4. Matching requires exact service/environment and meaningful technical word overlap. Disjoint explicit technology tags exclude a lesson. A compatible provider embedding also must meet the similarity threshold; provider errors, timeouts or different model spaces use clearly labelled keyword fallback. Embedding calls have a five-second application wait budget; underlying SDK requests remain bounded at 30 seconds. Only sanitized lesson/incident text is submitted by this advisor.
+5. Advice is saved before WebSocket delivery and reloaded on reconnect/poll. Stable IDs suppress repeats for the same incident, lesson content and scope. **Useful / Irrelevant** stores shared team feedback; irrelevant advice remains visible in history and the same revision is not emitted again. Editing relevant lesson content invalidates approval; revocation excludes future matches. Older advice is marked inactive if its approval or scope changes.
+
+With no configured Supabase, advisor state uses explicitly labelled temporary process memory and does not survive a backend restart. Configured storage failures return HTTP 503 rather than claiming a successful local save. Incident capture continues if the advisor fails. The existing connected Slack incident channel receives a best-effort advice summary; failures do not erase the saved advice and channel delivery is not a guaranteed notification queue. Review writes require the workspace key; deploy behind trusted workspace access because the rest of this prototype does not provide tenant authentication.
+
+Validation covers import → approval → live action → sourced advice → feedback, stale/revoked reviews, scope and technology exclusion, unrelated actions, redaction before embeddings, model compatibility, duplicate inserts, storage failures, pipeline continuity and browser reloads. Fixtures are synthetic and send no real Slack messages.
 
 ## Team
 
