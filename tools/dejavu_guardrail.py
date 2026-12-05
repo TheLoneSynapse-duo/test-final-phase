@@ -369,6 +369,13 @@ def _evaluate_paths(rule, relative_paths, head, base, args, github) -> int:
         except OSError as exc:
             _out(f"warning: could not write summary: {exc}")
 
+    if args.result_file:
+        try:
+            result = _build_result_payload(rule, verdicts)
+            Path(args.result_file).write_text(json.dumps(result, indent=2), encoding="utf-8")
+        except OSError as exc:
+            _out(f"warning: could not write result file: {exc}")
+
     verdict_names = {v["verdict"] for v in verdicts}
     if "FAIL" in verdict_names:
         return 1
@@ -377,10 +384,57 @@ def _evaluate_paths(rule, relative_paths, head, base, args, github) -> int:
     return 0
 
 
+def _build_result_payload(rule, verdicts) -> dict:
+    """Build a structured result payload for the notification service."""
+    # Use the first verdict (there should usually be one)
+    verdict = verdicts[0] if verdicts else {}
+    calc = verdict.get("calculation") or {}
+    flagged = verdict.get("flagged") or {}
+    evidence = verdict.get("evidence") or {}
+    rule_data = verdict.get("rule") or {}
+
+    # Determine check_state and conclusion from verdict
+    if verdict.get("verdict") == "FAIL":
+        check_state = "blocked"
+        conclusion = "failure"
+    elif verdict.get("verdict") == "PASS":
+        check_state = "passed"
+        conclusion = "success"
+    elif verdict.get("verdict") == "NEEDS_REVIEW":
+        check_state = "review_required"
+        conclusion = "neutral"
+    else:
+        check_state = "unknown"
+        conclusion = None
+
+    return {
+        "check_state": check_state,
+        "conclusion": conclusion,
+        "summary": verdict.get("message", "Check completed"),
+        "calculation": calc.get("math"),
+        "suggested_math": calc.get("suggested_pool_size"),
+        "suggested_setting": "DB_POOL_SIZE",
+        "allocation": rule.get("allocation", {}).get("connections"),
+        "peak_pods": calc.get("planned_pods"),
+        "offending_file": flagged.get("path"),
+        "offending_line": flagged.get("line_number"),
+        "offending_text": flagged.get("text"),
+        "incident_id": evidence.get("incident_id"),
+        "evidence_quote": evidence.get("quote"),
+        "local_command": verdict.get("local_command"),
+    }
+
+
 def _run_notify(args, github: bool) -> int:
-    """Post check events to the notification service."""
+    """Post check events to the notification service.
+
+    The notify command consumes a result file written by the check command
+    (--result-file) when --github is set, or evaluates the unsafe fixture for
+    demonstration purposes.
+    """
     import urllib.request
     import json
+    import os
 
     app_url = args.app_url.rstrip("/")
     secret = args.secret
@@ -397,65 +451,91 @@ def _run_notify(args, github: bool) -> int:
 
     rule_version = loaded.rule.get("version", 1)
 
-    # Get the current commit SHA
+    # Get GitHub context values
     commit_sha = _git("rev-parse", "HEAD") or "unknown"
+    pull_request = os.environ.get("GITHUB_PULL_REQUEST_NUMBER", "") or ""
+    workflow_run_id = os.environ.get("GITHUB_RUN_ID", "") or ""
+    workflow_run_attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1") or "1")
 
-    # Determine check state from the evaluation result
-    from app.guardrails.evaluator import evaluate as run_evaluate
-
-    unsafe_path = Path("demo/checkout-api/unsafe/deployment.yaml")
-    if unsafe_path.exists():
-        unsafe_content = unsafe_path.read_text(encoding="utf-8")
-        base_path_obj = Path("demo/checkout-api/base/deployment.yaml")
-        if base_path_obj.exists():
-            base_content = base_path_obj.read_text(encoding="utf-8")
-        else:
-            base_content = None
-
-        verdict = run_evaluate(
-            loaded.rule,
-            path="demo/checkout-api/unsafe/deployment.yaml",
-            content=unsafe_content,
-            base_path="demo/checkout-api/base/deployment.yaml",
-            base_content=base_content,
-        )
-
-        check_state = "blocked" if verdict["verdict"] == "FAIL" else "passed"
-        conclusion = "failure" if verdict["verdict"] == "FAIL" else "success"
-        summary = verdict.get("message", "Check completed")
-        calculation = None
-        suggested_math = None
-        if isinstance(verdict.get("calculation"), dict):
-            calculation = verdict["calculation"].get("math")
-            suggested_math = verdict["calculation"].get("suggested_pool_size")
-        allocation = suggested_math
-        peak_pods = 13
-        offending_file = "deploy/prod/checkout-api/deployment.yaml"
-        offending_line = 17
-        offending_text = "replicas: 17"
-        local_command = f"python tools/dejavu_guardrail.py check --rules {args.rules} --rule {rule_id} --head ."
+    # Read result from file if provided, otherwise evaluate the unsafe fixture
+    result_file = args.result_file
+    if result_file and Path(result_file).exists():
+        result = json.loads(Path(result_file).read_text(encoding="utf-8"))
+        check_state = result.get("check_state", "unknown")
+        conclusion = result.get("conclusion")
+        summary = result.get("summary", "Check completed")
+        calculation = result.get("calculation")
+        suggested_math = result.get("suggested_math")
+        suggested_setting = result.get("suggested_setting")
+        allocation = result.get("allocation")
+        peak_pods = result.get("peak_pods")
+        offending_file = result.get("offending_file")
+        offending_line = result.get("offending_line")
+        offending_text = result.get("offending_text")
+        local_command = result.get("local_command")
+        incident_id = result.get("incident_id")
+        evidence_quote = result.get("evidence_quote")
     else:
-        check_state = "unknown"
-        conclusion = None
-        summary = "No check result available"
-        calculation = None
-        suggested_math = None
-        suggested_setting = None
-        allocation = None
-        peak_pods = None
-        offending_file = None
-        offending_line = None
-        offending_text = None
-        local_command = None
+        # Fall back to evaluating the unsafe fixture for demonstration
+        from app.guardrails.evaluator import evaluate as run_evaluate
 
-    # Build the event payload
+        unsafe_path = Path("demo/checkout-api/unsafe/deployment.yaml")
+        if unsafe_path.exists():
+            unsafe_content = unsafe_path.read_text(encoding="utf-8")
+            base_path_obj = Path("demo/checkout-api/base/deployment.yaml")
+            if base_path_obj.exists():
+                base_content = base_path_obj.read_text(encoding="utf-8")
+            else:
+                base_content = None
+
+            verdict = run_evaluate(
+                loaded.rule,
+                path="demo/checkout-api/unsafe/deployment.yaml",
+                content=unsafe_content,
+                base_path="demo/checkout-api/base/deployment.yaml",
+                base_content=base_content,
+            )
+
+            check_state = "blocked" if verdict["verdict"] == "FAIL" else "passed"
+            conclusion = "failure" if verdict["verdict"] == "FAIL" else "success"
+            summary = verdict.get("message", "Check completed")
+            calculation = None
+            suggested_math = None
+            if isinstance(verdict.get("calculation"), dict):
+                calculation = verdict["calculation"].get("math")
+                suggested_math = verdict["calculation"].get("suggested_pool_size")
+            allocation = suggested_math
+            peak_pods = verdict.get("calculation", {}).get("planned_pods")
+            offending_file = verdict.get("flagged", {}).get("path") or "deploy/prod/checkout-api/deployment.yaml"
+            offending_line = verdict.get("flagged", {}).get("line_number")
+            offending_text = verdict.get("flagged", {}).get("text")
+            local_command = f"python tools/dejavu_guardrail.py check --rules {args.rules} --rule {rule_id} --head ."
+            incident_id = verdict.get("evidence", {}).get("incident_id")
+            evidence_quote = verdict.get("evidence", {}).get("quote")
+        else:
+            check_state = "unknown"
+            conclusion = None
+            summary = "No check result available"
+            calculation = None
+            suggested_math = None
+            suggested_setting = None
+            allocation = None
+            peak_pods = None
+            offending_file = None
+            offending_line = None
+            offending_text = None
+            local_command = None
+            incident_id = None
+            evidence_quote = None
+
+    # Build the event payload (do NOT include the secret in the event content)
     event = {
-        "service": "checkout-api",
-        "environment": "prod",
-        "pull_request": "",
+        "service": loaded.rule.get("target", {}).get("deployment", "checkout-api"),
+        "environment": loaded.rule.get("target", {}).get("namespace", "prod"),
+        "pull_request": pull_request,
         "commit_sha": commit_sha,
-        "workflow_run_id": "",
-        "workflow_run_attempt": 1,
+        "workflow_run_id": workflow_run_id,
+        "workflow_run_attempt": workflow_run_attempt,
         "rule_id": rule_id,
         "rule_version": rule_version,
         "check_state": check_state,
@@ -466,16 +546,15 @@ def _run_notify(args, github: bool) -> int:
         "offending_text": offending_text,
         "calculation": calculation,
         "suggested_math": suggested_math,
-        "suggested_setting": "DB_POOL_SIZE" if suggested_setting is None else suggested_setting,
+        "suggested_setting": suggested_setting or "DB_POOL_SIZE",
         "allocation": allocation,
         "peak_pods": peak_pods,
-        "incident_id": None,
-        "evidence_quote": None,
+        "incident_id": incident_id,
+        "evidence_quote": evidence_quote,
         "local_command": local_command,
-        "notification_secret": secret,
     }
 
-    # Post to the notification service
+    # Post to the notification service with proper auth header
     url = f"{app_url}/api/guardrails/notifications/ingest"
     data = json.dumps(event).encode("utf-8")
 
@@ -484,6 +563,7 @@ def _run_notify(args, github: bool) -> int:
         data=data,
         headers={
             "Content-Type": "application/json",
+            "X-Notification-Secret": secret,
         },
         method="POST",
     )
@@ -566,6 +646,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     check.add_argument("--json", action="store_true", help="print the verdicts as JSON")
     check.add_argument("--github", action="store_true", help="emit GitHub Actions annotations (auto in Actions)")
     check.add_argument("--summary-file", default=os.environ.get("GITHUB_STEP_SUMMARY"))
+    check.add_argument("--result-file", default=None, help="write structured check result to this file for notify")
+
 
     demo = sub.add_parser("demo", help="run the bundled demonstration fixtures")
     demo.add_argument("--rules", default=".dejavu/rules")
@@ -577,6 +659,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     notify.add_argument("--rule", default="checkout-db-pool-budget")
     notify.add_argument("--app-url", required=True, help="base URL of the notification service")
     notify.add_argument("--secret", required=True, help="NOTIFICATION_SECRET for authentication")
+    notify.add_argument("--result-file", default=None, help="path to the check result JSON file (from --result-file)")
 
     args = parser.parse_args(argv)
     github = bool(getattr(args, "github", False) or os.environ.get("GITHUB_ACTIONS"))

@@ -9,9 +9,7 @@ Supabase is not configured.
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
-import hashlib
 import logging
 from datetime import timezone
 from typing import Any, Dict, List, Optional
@@ -493,6 +491,41 @@ class SupabaseNotificationDeliveryStore(MemoryDeliveryStore):
             logger.warning("Supabase delivery upsert failed: %s", exc)
 
         return result
+
+    def claim_pending(self, delivery_id: str) -> bool:
+        """Atomically claim a pending delivery (set state to 'retrying').
+
+        Uses Supabase's update with state filter for atomicity.
+        Returns True if claimed, False if already claimed or not pending.
+        """
+        if not _supabase_available():
+            # Fall back to in-memory claim.
+            return super().claim_pending(delivery_id)
+
+        try:
+            from supabase import create_client
+            client = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+
+            # Atomic update: only update if state is 'pending'
+            result = (
+                client.table("notification_deliveries")
+                .update({"state": "retrying", "updated_at": _now_iso()})
+                .eq("id", delivery_id)
+                .eq("state", "pending")
+                .execute()
+            )
+
+            if result.data and len(result.data) > 0:
+                # Update in-memory cache
+                delivery = self._deliveries.get(delivery_id)
+                if delivery:
+                    delivery.state = DeliveryState.RETRYING
+                return True
+
+            return False
+        except Exception as exc:
+            logger.warning("Supabase delivery claim_pending failed: %s", exc)
+            return False
 
 
 # ── PR revision tracker ────────────────────────────────────────────────────

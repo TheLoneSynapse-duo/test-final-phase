@@ -7,20 +7,14 @@ import logging
 import re
 from datetime import timezone
 from enum import Enum
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
 from slack_sdk import WebClient
 
 from app.config import settings
-from app.guardrails import parse_resources
 
 logger = logging.getLogger(__name__)
-
-_CHANNEL_LINK_RE = re.compile(r"<(?P<kind>#|@)(?P<id>[A-Z0-9]+)>")
-def _plain_text(text: str) -> str:
-    return _CHANNEL_LINK_RE.sub(r"\g<kind>\g<id>", text)
 
 _SANITIZER = None
 
@@ -28,9 +22,6 @@ _SANITIZER = None
 
 def _now_iso() -> str:
     return dt.datetime.now(timezone.utc).isoformat()
-
-def _preferences_store() -> "PreferencesStore":
-    return PreferencesStore()
 
 class NotificationPreferences(BaseModel):
     enabled: bool = False
@@ -49,7 +40,8 @@ class PreferencesStore:
         raise NotImplementedError
 
 class MemoryPreferencesStore(PreferencesStore):
-    _store: Dict[str, NotificationPreferences] = {}
+    def __init__(self) -> None:
+        self._store: Dict[str, NotificationPreferences] = {}
 
     def load(self) -> NotificationPreferences:
         return self._store.get("preferences", NotificationPreferences())
@@ -92,8 +84,17 @@ class DeliveryStore:
     def upsert(self, delivery: NotificationDelivery) -> NotificationDelivery:
         raise NotImplementedError
 
+    def claim_pending(self, delivery_id: str) -> bool:
+        """Atomically claim a pending delivery for dispatch.
+
+        Returns True if the delivery was PENDING and is now being processed.
+        Returns False if the delivery was already claimed or is in another state.
+        """
+        raise NotImplementedError
+
 class MemoryEventStore:
-    _events: Dict[str, Any] = {}
+    def __init__(self) -> None:
+        self._events: Dict[str, Any] = {}
 
     def save(self, event: Any) -> Any:
         if not event.id:
@@ -105,12 +106,30 @@ class MemoryEventStore:
         return self._events.get(event_id)
 
 class MemoryDeliveryStore(DeliveryStore):
-    _deliveries: Dict[str, NotificationDelivery] = {}
+    def __init__(self) -> None:
+        self._deliveries: Dict[str, NotificationDelivery] = {}
 
     def list_pending(self, before: Optional[str] = None) -> List[NotificationDelivery]:
-        out = [d for d in self._deliveries.values() if d.state in (DeliveryState.PENDING, DeliveryState.RETRYING)]
-        if before:
-            out = [d for d in out if d.next_retry_at and d.next_retry_at <= before]
+        """Return pending and retrying deliveries.
+
+        - Pending: always ready.
+        - Retrying: returned if before is None (process all) or if
+          next_retry_at <= before (process due ones only).
+        """
+        now = _now_iso()
+        cutoff = before or now
+        out = []
+        for d in self._deliveries.values():
+            if d.state not in (DeliveryState.PENDING, DeliveryState.RETRYING):
+                continue
+            # Pending deliveries are always ready.
+            if d.state == DeliveryState.PENDING:
+                out.append(d)
+            # Retrying deliveries: return all if before is None, else filter by next_retry_at.
+            elif before is None:
+                out.append(d)
+            elif d.next_retry_at is not None and d.next_retry_at <= cutoff:
+                out.append(d)
         return sorted(out, key=lambda d: d.next_retry_at or "")
 
     def get(self, delivery_id: str) -> Optional[NotificationDelivery]:
@@ -119,6 +138,21 @@ class MemoryDeliveryStore(DeliveryStore):
     def upsert(self, delivery: NotificationDelivery) -> NotificationDelivery:
         self._deliveries[delivery.id] = delivery
         return delivery
+
+    def claim_pending(self, delivery_id: str) -> bool:
+        """Atomically claim a pending delivery.
+
+        Returns True if the delivery was PENDING and is now claimed.
+        Uses a compare-and-swap pattern for atomicity.
+        """
+        delivery = self._deliveries.get(delivery_id)
+        if delivery is None:
+            return False
+        if delivery.state != DeliveryState.PENDING:
+            return False
+        # Atomically transition to RETRYING (claimed state).
+        delivery.state = DeliveryState.RETRYING
+        return True
 
 # ── event model ───────────────────────────────────────────────────────────────
 
@@ -251,7 +285,8 @@ class NotificationDispatcher:
             last_attempt_at=None,
             last_error=None,
             message_ts=None,
-            next_retry_at=None,
+            # Pending deliveries are ready immediately (no scheduled retry time).
+            next_retry_at=_now_iso(),
             created_at=_now_iso(),
             updated_at=_now_iso(),
         )
@@ -276,12 +311,36 @@ class NotificationDispatcher:
         return "guardrail"
 
     async def dispatch_pending(self, until: Optional[str] = None) -> List[NotificationDelivery]:
+        """Process pending and due retrying deliveries.
+
+        Each delivery is claimed atomically before sending to prevent
+        duplicate sends from concurrent workers.
+        """
         pending = self.delivery_store.list_pending(before=until)
         results: List[NotificationDelivery] = []
         for delivery in pending:
+            # Atomically claim this delivery by setting state to RETRYING
+            # only if it's still PENDING (prevents duplicate claims).
+            if delivery.state == DeliveryState.PENDING:
+                claimed = self.delivery_store.claim_pending(delivery.id)
+                if not claimed:
+                    # Another worker claimed it; skip.
+                    continue
+                delivery.state = DeliveryState.RETRYING
+            elif delivery.state != DeliveryState.RETRYING:
+                # Not in a dispatchable state; skip.
+                continue
+
             event = self._lookup_event(delivery)
             if event is None:
+                # Event not found; mark as failed.
+                delivery.state = DeliveryState.FAILED
+                delivery.last_error = "Event not found"
+                delivery.updated_at = _now_iso()
+                self.delivery_store.upsert(delivery)
+                results.append(delivery)
                 continue
+
             try:
                 result = await self._send(event, delivery)
                 results.append(result)
@@ -424,7 +483,7 @@ def _sanitize_for_slack(text: str, event: CheckEvent) -> str:
     s = re.sub(r"\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", "[IP]", s)
     return s
 
-def _build_message(event: CheckEvent, edit: bool = False, original_ts: Optional[str] = None) -> tuple[str, list]:
+def _build_message(event: CheckEvent, edit: bool = False) -> tuple[str, list]:
     lines: List[str] = []
     lines.append(f"DejaVu Ops — {event.service} {event.check_state}")
     if event.pull_request:
