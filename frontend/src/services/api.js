@@ -79,4 +79,26 @@ export const demoService = {
   dejavuScenario: async () => (await api.post('/demo/dejavu-scenario')).data,
 };
 
+export const experienceService = {
+  list: async (params = {}) => (await api.get('/experiences', { params })).data,
+  get: async (id) => (await api.get(`/experiences/${id}`)).data,
+  search: async (q, roles = null, limit = 10) =>
+    (await api.get('/experiences/search', { params: { q, roles, limit } })).data,
+  create: async (data) => (await api.post('/experiences', data)).data,
+  update: async (id, data) => (await api.put(`/experiences/${id}`, data)).data,
+  delete: async (id) => (await api.delete(`/experiences/${id}`)).data,
+  export: async (id) => (await api.get(`/experiences/${id}/export`)).data,
+  exportSelected: async (experienceIds) =>
+    (await api.post('/experiences/export-selected', { experience_ids: experienceIds })).data,
+  importPreview: async (experiences) =>
+    (await api.post('/experiences/import/preview', { experiences })).data,
+  importConfirm: async (data) => (await api.post('/experiences/import/confirm', data)).data,
+  draftRule: async (experienceId, payload) =>
+    (await api.post(`/experiences/${experienceId}/draft-rule`, payload)).data,
+  relevant: async (symptoms, roles = null) =>
+    (await api.get('/experiences/relevant', { params: { symptoms, roles } })).data,
+  demo: async () => (await api.get('/experiences/demo')).data,
+  categories: async () => (await api.get('/experiences/categories')).data,
+};
+
 export default api;

@@ -14,11 +14,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
+
+from app.config import settings
 
 from ..guardrails import capacity
 from ..guardrails.evaluator import evaluate as run_evaluate
+from ..guardrails.notifications import (
+    CheckEvent,
+    DeliveryState,
+    NotificationPreferences,
+    NotificationDispatcher,
+    _test_delivery,
+)
+from ..guardrails.notification_storage import (
+    _build_supabase_stores,
+    SupabaseNotificationPRRevisionStore,
+)
 from ..guardrails.rules import (
     RuleError,
     build_draft,
@@ -31,6 +44,9 @@ from ..guardrails.rules import (
     summarise,
     validate_rule,
 )
+
+import hmac
+
 
 logger = logging.getLogger(__name__)
 
@@ -579,3 +595,188 @@ async def integration_status():
         "html_url": latest.get("html_url"),
     }
     return payload
+
+
+# ── notification routes ─────────────────────────────────────────────────────────
+
+# Module-level shared stores (survive refresh within the same process).
+# Uses Supabase when configured, in-memory otherwise.
+_notification_prefs_store, _notification_event_store, _notification_delivery_store, _notification_pr_revision_store = _build_supabase_stores()
+
+
+def _notification_dispatcher() -> NotificationDispatcher:
+    return NotificationDispatcher(
+        _notification_prefs_store,
+        _notification_delivery_store,
+        _notification_event_store,
+    )
+
+
+# Incoming event model for the ingest endpoint (what the workflow actually sends).
+# The server adds id, event_id, and timestamp internally.
+class IngestCheckEvent(BaseModel):
+    service: str
+    environment: str
+    pull_request: Optional[str] = None
+    commit_sha: str
+    workflow_run_id: Optional[str] = None
+    workflow_run_attempt: Optional[int] = None
+    rule_id: str
+    rule_version: int = 1
+    check_state: str
+    conclusion: Optional[str] = None
+    summary: str = ""
+    offending_file: Optional[str] = None
+    offending_line: Optional[int] = None
+    offending_text: Optional[str] = None
+    calculation: Optional[str] = None
+    suggested_math: Optional[str] = None
+    suggested_setting: Optional[str] = None
+    allocation: Optional[int] = None
+    peak_pods: Optional[int] = None
+    incident_id: Optional[str] = None
+    evidence_quote: Optional[str] = None
+    local_command: Optional[str] = None
+
+
+def _constant_time_compare(a: str, b: str) -> bool:
+    """Constant-time string comparison to avoid timing leaks."""
+    if not a or not b:
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+@router.post("/notifications/preferences", response_model=NotificationPreferences)
+async def save_notification_preferences(payload: NotificationPreferences):
+    if not settings.NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: NOTIFICATION_SECRET is not configured.",
+        )
+    _notification_prefs_store.save(payload)
+    return payload
+
+
+@router.post("/notifications/preferences/test", response_model=dict)
+async def test_notification_preferences(payload: NotificationPreferences):
+    if not settings.NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: NOTIFICATION_SECRET is not configured.",
+        )
+    if not settings.SLACK_BOT_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: SLACK_BOT_TOKEN is not configured.",
+        )
+    _notification_prefs_store.save(payload)
+    result = await _test_delivery(payload)
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("error", "test notification failed"))
+    return result
+
+
+@router.get("/notifications/preferences", response_model=NotificationPreferences)
+async def get_notification_preferences():
+    return _notification_prefs_store.load()
+
+
+@router.post("/notifications/ingest", response_model=dict)
+async def ingest_notification_event(
+    payload: IngestCheckEvent,
+    x_notification_secret: Optional[str] = Header(None, alias="X-Notification-Secret"),
+):
+    """Accept an authenticated check event from GitHub Actions.
+
+    The caller must present `X-Notification-Secret` matching `NOTIFICATION_SECRET`.
+    Duplicate events are ignored idempotently via the event_id hash.
+    """
+    if not settings.NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: NOTIFICATION_SECRET is not configured.",
+        )
+
+    # Validate authentication using constant-time comparison.
+    header_secret = x_notification_secret or ""
+    if not _constant_time_compare(header_secret, settings.NOTIFICATION_SECRET):
+        raise HTTPException(status_code=401, detail="Missing or invalid notification secret.")
+
+    if not settings.SLACK_BOT_TOKEN:
+        _notification_event_store.save(
+            CheckEvent(
+                id="",
+                event_id="",
+                service=payload.service,
+                environment=payload.environment,
+                pull_request=payload.pull_request,
+                commit_sha=payload.commit_sha,
+                workflow_run_id=payload.workflow_run_id,
+                workflow_run_attempt=payload.workflow_run_attempt,
+                rule_id=payload.rule_id,
+                rule_version=payload.rule_version,
+                check_state=payload.check_state,
+                conclusion=payload.conclusion,
+                summary=payload.summary,
+                offending_file=payload.offending_file,
+                offending_line=payload.offending_line,
+                offending_text=payload.offending_text,
+                calculation=payload.calculation,
+                suggested_math=payload.suggested_math,
+                suggested_setting=payload.suggested_setting,
+                allocation=payload.allocation,
+                peak_pods=payload.peak_pods,
+                incident_id=payload.incident_id,
+                evidence_quote=payload.evidence_quote,
+                local_command=payload.local_command,
+                timestamp="",
+            )
+        )
+        return {"accepted": True, "status": "queued", "note": "SLACK_BOT_TOKEN not configured; delivery will be unavailable."}
+
+    dispatcher = _notification_dispatcher()
+    delivery = await dispatcher.store_event(
+        service=payload.service,
+        environment=payload.environment,
+        pull_request=payload.pull_request,
+        commit_sha=payload.commit_sha,
+        workflow_run_id=payload.workflow_run_id,
+        workflow_run_attempt=payload.workflow_run_attempt,
+        rule_id=payload.rule_id,
+        rule_version=payload.rule_version,
+        check_state=payload.check_state,
+        conclusion=payload.conclusion,
+        summary=payload.summary,
+        offending_file=payload.offending_file,
+        offending_line=payload.offending_line,
+        offending_text=payload.offending_text,
+        calculation=payload.calculation,
+        suggested_math=payload.suggested_math,
+        suggested_setting=payload.suggested_setting,
+        allocation=payload.allocation,
+        peak_pods=payload.peak_pods,
+        incident_id=payload.incident_id,
+        evidence_quote=payload.evidence_quote,
+        local_command=payload.local_command,
+    )
+
+    # Update PR revision tracker when delivery is sent
+    if delivery.state == DeliveryState.SENT and _notification_pr_revision_store is not None:
+        if payload.pull_request:
+            await _notification_pr_revision_store.record(
+                payload.service,
+                payload.environment,
+                payload.pull_request,
+                payload.commit_sha,
+                payload.rule_id,
+                payload.rule_version,
+                delivery.state,
+            )
+
+    return {
+        "accepted": True,
+        "status": delivery.state,
+        "delivery_id": delivery.id,
+        "event_id": delivery.event_id,
+        "message_ts": delivery.message_ts,
+    }

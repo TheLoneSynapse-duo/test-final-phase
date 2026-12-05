@@ -58,10 +58,29 @@ jobs:
           fi
 
       - name: Evaluate the manifests declared by the adopted rule
+        id: evaluate
         run: |
           python .guardrail-base/tools/dejavu_guardrail.py check \
             --rules .guardrail-base/.dejavu/rules \
             --rule checkout-db-pool-budget \
             --base "origin/${{ github.base_ref }}" \
             --head . \
-            --github
+            --github \
+            --result-file /tmp/guardrail-result.json
+
+      # Post check events to the notification service (auth via NOTIFICATION_SECRET).
+      # This runs even if the evaluator fails, so reporting/notification still
+      # works while preserving the failing job conclusion.
+      - name: Post check events to notification service
+        if: always()
+        env:
+          NOTIFICATION_SECRET: ${{ secrets.NOTIFICATION_SECRET }}
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          python .guardrail-base/tools/dejavu_guardrail.py notify \
+            --rules .guardrail-base/.dejavu/rules \
+            --rule checkout-db-pool-budget \
+            --app-url "$APP_URL" \
+            --secret "$NOTIFICATION_SECRET" \
+            --github \
+            --result-file /tmp/guardrail-result.json
