@@ -1,430 +1,1046 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
 import {
-  ShieldCheck, ShieldAlert, FileWarning, CheckCircle2, AlertTriangle,
-  Loader2, Play, Lock, Quote, ArrowRight, Database, WifiOff,
+  ShieldCheck, ShieldAlert, FileWarning, Loader2, Play, Lock, Quote, WifiOff,
+  ClipboardCopy, FileCode2, ExternalLink, RotateCcw, Wand2, ChevronDown,
+  ChevronRight, Clock, Github,
 } from 'lucide-react';
-import { guardrailService } from '../services/api';
+import { guardrailService, incidentService } from '../services/api';
 
-/* ── the preloaded, anonymised outage report ─────────────────────────────── */
-const REPORT = `POSTMORTEM — Payment API outage, 14 March (anonymised)
-Duration: 41 minutes · Severity: SEV-1 · Customers impacted: ~38,000.
+const DEMO_INCIDENT_ID = 'INC-2026-03-14-CHECKOUT-POOL';
+const RULE_ID = 'checkout-db-pool-budget';
+const SERVICE = 'checkout-api';
+const ENVIRONMENT = 'prod';
 
-At 14:07 UTC the payment API started returning 500s and the error rate climbed from 0.2% to 63% within four minutes.
-The primary database is provisioned with max_connections = 160, and the checkout service alone held 158 of them.
-Root cause: the new webhook handler opened a database session per delivery and never returned it to the pool.
-Because the connection pool was exhausted, health checks timed out and every checkout pod left the load balancer.
-Mitigation: rolling back the webhook change released the leaked sessions, and the error rate returned to zero at 14:48 UTC.
-Follow-up: no single service may reserve more connections than the primary's max_connections = 160 budget allows.`;
+/* ── demonstration data (checked into demo/checkout-api) ─────────────────── */
 
-const PRESET_CODE = `# charts/checkout/values.yaml — PR #1852
-replicaCount: 13
+const BASE = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  template:
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.13.2
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              value: "10"`;
 
-image:
-  repository: checkout-api
-  tag: v2.14.0
+const UNSAFE = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+spec:
+  replicas: 13
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 4
+  template:
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.14.0
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              value: "15"`;
 
-env:
-  DB_HOST: postgres-primary
-  DB_POOL_SIZE: 15
+const CORRECTED = UNSAFE.replace('value: "15"', 'value: "9"')
+  .replace('v2.14.0', 'v2.14.1');
 
-resources:
-  limits:
-    cpu: "1"
-    memory: 512Mi`;
+const MISSING_EVIDENCE = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+spec:
+  replicas: 13
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 4
+  template:
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.14.0
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: checkout-config
+                  key: db_pool_size`;
 
-const PRESETS = [
+const DEMO_CASES = [
   {
-    id: 'historical',
-    label: 'Preset 1 · Historical failure',
-    hint: '13 × 15 = 195 connections',
-    limit: 160,
-    expect: 'FAIL by 35',
-    code: PRESET_CODE,
+    id: 'unsafe',
+    label: 'Unsafe rollout',
+    description: '13 replicas + 4 surge pods, pool 15',
+    path: 'deploy/prod/checkout-api/deployment.yaml',
+    content: UNSAFE,
+    base: BASE,
   },
   {
-    id: 'after-edit',
-    label: 'Preset 2 · Limit edited to 210',
-    hint: '13 × 15 = 195 ≤ 210',
-    limit: 210,
-    expect: 'PASS · 15 spare',
-    code: PRESET_CODE,
+    id: 'corrected',
+    label: 'Corrected rollout',
+    description: 'Same rollout, pool 9',
+    path: 'deploy/prod/checkout-api/deployment.yaml',
+    content: CORRECTED,
+    base: BASE,
   },
   {
-    id: 'unseen',
-    label: 'Preset 3 · Unseen change',
-    hint: 'pool_size never declared',
-    limit: 210,
-    expect: 'NEEDS REVIEW',
-    code: `# pr-1904 — flash-sale concurrency bump
-replicaCount: 18
-
-env:
-  DB_HOST: postgres-primary
-  DB_CONNECT_TIMEOUT: 5
-
-resources:
-  limits:
-    memory: 768Mi`,
+    id: 'missing',
+    label: 'Missing evidence',
+    description: 'Pool comes from a ConfigMap, so the check cannot resolve it',
+    path: 'deploy/prod/checkout-api/deployment.yaml',
+    content: MISSING_EVIDENCE,
+    base: BASE,
   },
 ];
+
+const CHECK_STATES = {
+  required: {
+    label: 'Check required',
+    icon: Clock,
+    explain: 'This configuration has not been evaluated against the adopted rule yet.',
+  },
+  checking: {
+    label: 'Checking',
+    icon: Loader2,
+    explain: 'Comparing the proposed configuration with the adopted rule.',
+  },
+  passed: {
+    label: 'Passed',
+    icon: ShieldCheck,
+    explain: 'The proposed capacity fits the allocation reserved for this service.',
+  },
+  blocked: {
+    label: 'Blocked',
+    icon: ShieldAlert,
+    explain: 'The proposed capacity exceeds the allocation reserved for this service.',
+  },
+  review: {
+    label: 'Review required',
+    icon: FileWarning,
+    explain: 'The check cannot reach a verdict until the listed input or review is resolved.',
+  },
+  unavailable: {
+    label: 'Check unavailable',
+    icon: WifiOff,
+    explain: 'The guardrail API could not be reached, so no verdict exists for this revision.',
+  },
+};
+
+/* ── helpers ─────────────────────────────────────────────────────────────── */
+
+function diffLines(base, head) {
+  const a = (base || '').split('\n');
+  const b = (head || '').split('\n');
+  const rows = [];
+  const dp = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      rows.push({ type: 'same', text: a[i], baseNo: i + 1, headNo: j + 1 });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      rows.push({ type: 'del', text: a[i], baseNo: i + 1 });
+      i += 1;
+    } else {
+      rows.push({ type: 'add', text: b[j], headNo: j + 1 });
+      j += 1;
+    }
+  }
+  while (i < a.length) { rows.push({ type: 'del', text: a[i], baseNo: i + 1 }); i += 1; }
+  while (j < b.length) { rows.push({ type: 'add', text: b[j], headNo: j + 1 }); j += 1; }
+  return rows;
+}
 
 function describeFailure(err) {
   const status = err?.response?.status;
   const detail = err?.response?.data?.detail;
-  if (detail) return `The guardrail API rejected the check (${status}): ${detail}`;
-  if (status >= 500) {
-    return `The guardrail API is not answering (HTTP ${status}). Start it with "uvicorn app.main:app --port 8000" and run the check again.`;
-  }
+  if (detail) return `The guardrail API rejected the request (${status}): ${detail}`;
+  if (status >= 500) return `The guardrail API is not answering (HTTP ${status}).`;
   if (status) return `The guardrail API returned HTTP ${status}.`;
-  return 'Could not reach the guardrail API. Start it with "uvicorn app.main:app --port 8000" and run the check again.';
+  return 'Could not reach the guardrail API.';
 }
 
-/* ── small building blocks ───────────────────────────────────────────────── */
-function PanelHead({ led, title, detail, icon: Icon }) {
+function revisionKey({ path, content, baseContent, rule }) {
+  return JSON.stringify([path, content, baseContent, rule?.rule_id, rule?.version]);
+}
+
+function formatDate(value) {
+  if (!value) return 'date unknown';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'date unknown' : date.toLocaleDateString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric',
+  });
+}
+
+function suggestFix(content, calculation) {
+  if (!calculation?.suggestion) return null;
+  const value = String(calculation.suggestion.pool_size);
+  const envVar = calculation.pool_env_var || 'DB_POOL_SIZE';
+  const pattern = new RegExp(`(name:\\s*${envVar}\\s*\\n\\s*value:\\s*")[^"]*(")`);
+  if (!pattern.test(content)) return null;
+  const next = content.replace(pattern, `$1${value}$2`);
+
+  const lines = next.split('\n');
+  const nameIndex = lines.findIndex((line) => new RegExp(`name:\\s*${envVar}\\b`).test(line));
+  let lineNumber = null;
+  if (nameIndex >= 0) {
+    for (let index = nameIndex; index < Math.min(nameIndex + 4, lines.length); index += 1) {
+      if (/^\s*value:/.test(lines[index])) { lineNumber = index + 1; break; }
+    }
+  }
+  return { content: next, value, lineNumber };
+}
+
+/* ── shared pieces ───────────────────────────────────────────────────────── */
+
+function Field({ label, children, htmlFor }) {
   return (
-    <div className="hw-bay-head">
-      <span className={`led ${led}`} />
-      <span className="hw-label">{title}</span>
-      {detail && <span className="mono-tag gr-panel-detail">{detail}</span>}
-      {Icon && <Icon size={12} className="bay-icon" />}
-    </div>
+    <label className="dc-field" htmlFor={htmlFor}>
+      <span className="dc-field-label">{label}</span>
+      {children}
+    </label>
   );
 }
 
-function VerdictCard({ result, approvedLimit, approved, error }) {
-  const tone = error ? 'error' : result?.verdict === 'FAIL' ? 'fail' : result?.verdict === 'PASS' ? 'pass' : 'review';
-  const VerdictIcon = error ? WifiOff : tone === 'fail' ? ShieldAlert : tone === 'pass' ? ShieldCheck : FileWarning;
+function StatePill({ state, compact = false }) {
+  const config = CHECK_STATES[state];
+  const Icon = config.icon;
+  return (
+    <span className={`dc-state dc-state-${state}`} title={config.explain}>
+      <Icon size={13} className={state === 'checking' ? 'animate-spin' : undefined} />
+      {!compact && config.label}
+    </span>
+  );
+}
+
+function VerdictPanel({
+  state, result, error, rule, revision, stale, onRetry, onPreviewFix, preview,
+  onApplyPreview, onDiscardPreview, onCheck, checking,
+}) {
+  const config = CHECK_STATES[state];
+  const Icon = config.icon;
+  const calc = result?.calculation;
+  const suggestion = calc?.suggestion;
 
   return (
-    <div className={`gr-verdict gr-verdict-${tone}`}>
-      <div className="gr-verdict-head">
-        <VerdictIcon size={18} />
-        <div className="gr-verdict-text">
-          <span className="gr-verdict-label">
-            {error ? 'CHECK FAILED' : result ? result.verdict.replace('_', ' ') : 'AWAITING CHECK'}
-          </span>
-          <span className="gr-verdict-rule">
-            rule · max_db_connections ≤ {approvedLimit}
-            {approved ? ' · approved' : ' · not yet approved'}
-          </span>
+    <div className={`dc-result dc-result-${state}`}>
+      <div className="dc-result-head">
+        <span className="dc-result-icon"><Icon size={18} className={state === 'checking' ? 'animate-spin' : undefined} /></span>
+        <div>
+          <h3 className="dc-result-title">{config.label}</h3>
+          <p className="dc-result-explain">{config.explain}</p>
         </div>
       </div>
 
-      {error ? (
-        <div className="gr-error">
-          <strong>No verdict produced</strong>
+      {state === 'unavailable' && (
+        <div className="dc-inline-error" role="alert">
           <p>{error}</p>
+          <button type="button" className="hw-btn" onClick={onRetry}>Retry check</button>
         </div>
-      ) : result && (
+      )}
+
+      {state === 'required' && (
         <>
-          <div className="gr-math">
-            <span className="hw-label">required connections</span>
-            <code>{result.math || '—'}</code>
-          </div>
-
-          {result.required_connections != null && (
-            <div className="gr-verdict-grid">
-              <div>
-                <em>replicas</em>
-                <span>{result.replicas ?? '—'}</span>
-              </div>
-              <div>
-                <em>pool / pod</em>
-                <span>{result.pool_size ?? result.max_connections ?? '—'}</span>
-              </div>
-              <div>
-                <em>required</em>
-                <span>{result.required_connections}</span>
-              </div>
-              <div>
-                <em>{result.headroom < 0 ? 'over by' : 'spare'}</em>
-                <span>{Math.abs(result.headroom)}</span>
-              </div>
-            </div>
-          )}
-
-          {result.verdict === 'NEEDS_REVIEW' ? (
-            <div className="gr-missing">
-              <AlertTriangle size={12} />
-              <div>
-                <strong>Missing: {result.missing_parameters.join(', ')}</strong>
-                <p>{result.missing_detail}</p>
-              </div>
-            </div>
-          ) : (
-            result.flagged_line && (
-              <div className="gr-flag">
-                <span className="hw-label">flagged line {result.flagged_line.line_number}</span>
-                <code>
-                  <span className="gr-flag-no">{result.flagged_line.line_number}</span>
-                  {result.flagged_line.text}
-                </code>
-              </div>
-            )
-          )}
-
-          <div className="gr-quote">
-            <Quote size={11} className="gr-quote-mark" />
-            <div>
-              <span className="hw-label">justified by the outage report</span>
-              <p>{result.justifying_sentence || 'No report loaded for this run.'}</p>
-            </div>
-          </div>
-
-          <div className="gr-verdict-foot">
-            <span>deterministic check · verified by the guardrail API</span>
-          </div>
+          <p className="dc-muted">
+            {stale
+              ? 'The configuration changed after the last evaluation, so the previous result was discarded.'
+              : 'Run the check to evaluate this revision against the adopted rule.'}
+          </p>
+          <button type="button" className="hw-btn dark dc-wide" onClick={onCheck} disabled={checking || !rule}>
+            {checking ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+            Check proposed change
+          </button>
         </>
+      )}
+
+      {state === 'review' && !result && (
+        <div className="dc-checks">
+          <p><strong>No adopted rule</strong> for this service yet. A draft must be created from incident evidence, reviewed and adopted before a verdict exists.</p>
+        </div>
+      )}
+
+      {state === 'review' && result && (
+        <div className="dc-checks">
+          {(result.checks || []).map((check) => (
+            <p key={check.code}><strong>{check.code}</strong> {check.message}</p>
+          ))}
+          {result.message && <p className="dc-muted">{result.message}</p>}
+        </div>
+      )}
+
+      {result && (state === 'passed' || state === 'blocked') && (
+        <>
+          <div className="dc-calc">
+            <span className="dc-calc-label">Required capacity</span>
+            <code>{calc.math}</code>
+          </div>
+          <dl className="dc-facts">
+            <div><dt>Allocation</dt><dd>{calc.allocation}</dd></div>
+            <div><dt>Peak pods</dt><dd>{calc.planned_pods}</dd></div>
+            <div><dt>Pool per pod</dt><dd>{calc.connections_per_pod}</dd></div>
+            <div>
+              <dt>{calc.headroom < 0 ? 'Exceeded by' : 'Remaining'}</dt>
+              <dd className={calc.headroom < 0 ? 'dc-bad' : 'dc-good'}>{Math.abs(calc.headroom)}</dd>
+            </div>
+          </dl>
+          <p className="dc-line">
+            <span>Surge</span> {calc.surge_reason}
+          </p>
+          {result.flagged && (
+            <div className="dc-offender">
+              <span className="dc-offender-label">Offending setting · line {result.flagged.line_number}</span>
+              <code>{result.flagged.text}</code>
+            </div>
+          )}
+        </>
+      )}
+
+      {state === 'blocked' && suggestion && !preview && (
+        <div className="dc-suggestion">
+          <span className="dc-suggestion-label">Fits this allocation</span>
+          <code>{suggestion.setting}</code>
+          <p>{suggestion.math}</p>
+          <p className="dc-muted">{suggestion.explanation}</p>
+          <button type="button" className="hw-btn" onClick={onPreviewFix}>
+            <Wand2 size={12} /> Preview suggested fix
+          </button>
+        </div>
+      )}
+
+      {preview && (
+        <div className="dc-preview">
+          <span className="dc-preview-label">Previewing correction</span>
+          <p>
+            Line {preview.lineNumber || '—'}: <code>DB_POOL_SIZE = {preview.value}</code> — evaluated by the same rule.
+          </p>
+          <div className="dc-preview-actions">
+            <button type="button" className="hw-btn dark" onClick={onApplyPreview}>Keep correction</button>
+            <button type="button" className="hw-btn" onClick={onDiscardPreview}>Discard</button>
+          </div>
+        </div>
+      )}
+
+      {result?.assumptions?.length > 0 && (
+        <details className="dc-assumptions">
+          <summary>Assumptions behind this verdict ({result.assumptions.length})</summary>
+          <ul>{result.assumptions.map((item) => <li key={item}>{item}</li>)}</ul>
+        </details>
+      )}
+
+      {result?.evidence?.quote && (
+        <div className="dc-quote">
+          <Quote size={12} />
+          <div>
+            <span className="dc-quote-label">Evidence · incident {result.evidence.incident_id}</span>
+            <p>{result.evidence.quote}</p>
+          </div>
+        </div>
+      )}
+
+      {result?.local_command && (
+        <div className="dc-cmd">
+          <span className="dc-quote-label">Verify locally</span>
+          <code>{result.local_command}</code>
+          <button
+            type="button"
+            className="dc-copy"
+            onClick={() => navigator.clipboard?.writeText(result.local_command)}
+            aria-label="Copy local verification command"
+          >
+            <ClipboardCopy size={13} />
+          </button>
+        </div>
+      )}
+
+      {(state === 'passed' || state === 'blocked') && (
+        <p className="dc-revision">
+          Input {revision || result?.file?.revision} · rule {rule?.rule_id} v{rule?.version}
+        </p>
       )}
     </div>
   );
 }
 
 /* ── main view ───────────────────────────────────────────────────────────── */
-export default function GuardrailCheck() {
-  const [report, setReport] = useState(REPORT);
-  const [limit, setLimit] = useState(String(PRESETS[0].limit));
-  const [approvedLimit, setApprovedLimit] = useState(PRESETS[0].limit);
-  // The limit the reviewer actually signed off on; null until they approve.
-  const [approvedValue, setApprovedValue] = useState(null);
-  const [needsLimit, setNeedsLimit] = useState(false);
-  const [sentence, setSentence] = useState('');
-  const [approving, setApproving] = useState(false);
+
+export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIncidents }) {
+  const [rules, setRules] = useState([]);
+  const [activeRule, setActiveRule] = useState(null);
+  const [integration, setIntegration] = useState(null);
+
+  const [incidents, setIncidents] = useState([]);
+  const [sourceIncidentId, setSourceIncidentId] = useState(DEMO_INCIDENT_ID);
+  const [incident, setIncident] = useState(null);
+  const [incidentError, setIncidentError] = useState(null);
+  const [showReport, setShowReport] = useState(false);
+
+  const [draft, setDraft] = useState(null);
+  const [draftMeta, setDraftMeta] = useState(null);
+  const [draftIssues, setDraftIssues] = useState([]);
+  const [adoptedSignature, setAdoptedSignature] = useState(null);
+  const [busy, setBusy] = useState(null);
+
+  const [allocation, setAllocation] = useState('160');
+  const [allocationSource, setAllocationSource] = useState(
+    '160 of postgres-primary max_connections reserved for checkout (capacity review 2026-03-10)',
+  );
+  const [reviewer, setReviewer] = useState('@oncall-lead');
+
+  const [caseId, setCaseId] = useState('unsafe');
+  const [path, setPath] = useState(DEMO_CASES[0].path);
+  const [code, setCode] = useState(DEMO_CASES[0].content);
+  const [baseContent, setBaseContent] = useState(DEMO_CASES[0].base);
+  const [tab, setTab] = useState('proposed');
+  const [preview, setPreview] = useState(null);
+
+  const [result, setResult] = useState(null);
+  const [resultKey, setResultKey] = useState(null);
+  const [evaluating, setEvaluating] = useState(false);
+  const [apiError, setApiError] = useState(null);
   const [notice, setNotice] = useState(null);
 
-  const [code, setCode] = useState(PRESETS[0].code);
-  const [activePreset, setActivePreset] = useState(PRESETS[0].id);
-  const [result, setResult] = useState(null);
-  const [evaluating, setEvaluating] = useState(false);
-  const [checkError, setCheckError] = useState(null);
-
+  const seqRef = useRef(0);
   const gutterRef = useRef(null);
-  const lineCount = useMemo(() => code.split('\n').length, [code]);
 
-  // Every verdict comes from POST /api/guardrails/evaluate: there is no second
-  // copy of the arithmetic in the browser to disagree with the API.
-  const runCheck = useCallback(async (diff, limitValue) => {
+  const signature = JSON.stringify({
+    sourceIncidentId, allocation, allocationSource, reviewer,
+  });
+  const reviewInvalidated = Boolean(adoptedSignature) && adoptedSignature !== signature;
+
+  const currentKey = revisionKey({ path, content: code, baseContent, rule: activeRule });
+  const stale = Boolean(result) && resultKey !== currentKey;
+  const diffRows = useMemo(() => diffLines(baseContent, code), [baseContent, code]);
+  const lineCount = code.split('\n').length;
+  const flaggedLine = stale ? null : result?.flagged?.line_number ?? null;
+
+  const checkState = (() => {
+    if (apiError) return 'unavailable';
+    if (evaluating) return 'checking';
+    if (!activeRule) return 'review';
+    if (!result || stale) return 'required';
+    if (result.verdict === 'PASS') return 'passed';
+    if (result.verdict === 'FAIL') return 'blocked';
+    return 'review';
+  })();
+
+  const ruleIncident = draft?.incident || activeRule?.incident || null;
+  const evidence = draft?.evidence || activeRule?.evidence || null;
+
+  const runCheck = useCallback(async ({ nextPath, nextCode, nextBase, rule }) => {
+    if (!rule) return;
+    const seq = ++seqRef.current;
+    const key = revisionKey({ path: nextPath, content: nextCode, baseContent: nextBase, rule });
     setEvaluating(true);
-    setCheckError(null);
+    setApiError(null);
     try {
-      const data = await guardrailService.evaluate({ diff, approved_limit: limitValue, report });
+      const data = await guardrailService.evaluate({
+        rule_id: rule.rule_id,
+        version: rule.version,
+        path: nextPath,
+        content: nextCode,
+        base_path: nextPath,
+        base_content: nextBase,
+      });
+      if (seq !== seqRef.current) return;
       setResult(data);
-      if (data.justifying_sentence) setSentence(data.justifying_sentence);
+      setResultKey(key);
     } catch (err) {
+      if (seq !== seqRef.current) return;
       setResult(null);
-      setCheckError(describeFailure(err));
+      setResultKey(null);
+      setApiError(describeFailure(err));
     } finally {
-      setEvaluating(false);
+      if (seq === seqRef.current) setEvaluating(false);
     }
-  }, [report]);
-
-  // The preloaded change is the 195-connection failure: show the API's verdict for it.
-  useEffect(() => {
-    runCheck(PRESETS[0].code, PRESETS[0].limit);
-    // Mount only: later checks come from the button or a preset.
   }, []);
 
-  const applyPreset = (preset) => {
-    setActivePreset(preset.id);
-    setCode(preset.code);
-    setLimit(String(preset.limit));
-    setApprovedLimit(preset.limit);
-    setNotice({ kind: 'info', text: `${preset.label} loaded · expected ${preset.expect}` });
-    runCheck(preset.code, preset.limit);
+  const refreshRules = useCallback(async () => {
+    const listing = await guardrailService.rules();
+    const list = listing.rules || [];
+    setRules(list);
+    return list;
+  }, []);
+
+  const loadIncident = useCallback(async (id) => {
+    if (!id) return;
+    setIncidentError(null);
+    try {
+      const data = await guardrailService.incident(id);
+      setIncident(data);
+    } catch (err) {
+      setIncident(null);
+      setIncidentError(describeFailure(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const listing = await guardrailService.rules();
+        if (!alive) return;
+        setRules(listing.rules || []);
+        const adopted = (listing.rules || [])
+          .filter((item) => item.rule_id === RULE_ID && item.status === 'active' && item.review?.status === 'reviewed')
+          .sort((a, b) => b.version - a.version)[0];
+        if (adopted) {
+          setActiveRule(adopted);
+          runCheck({ nextPath: DEMO_CASES[0].path, nextCode: DEMO_CASES[0].content, nextBase: DEMO_CASES[0].base, rule: adopted });
+        } else {
+          setNotice({
+            kind: 'warn',
+            text: 'No adopted rule for this service yet. Create a draft from the incident evidence and adopt it.',
+          });
+        }
+        // A draft saved before the refresh stays reviewable: adoption must not
+        // depend on the tab that happened to create it.
+        const pending = (listing.rules || [])
+          .filter((item) => item.source === 'drafts' && item.rule_id === RULE_ID)
+          .sort((a, b) => b.version - a.version)[0];
+        if (pending) {
+          try {
+            const stored = await guardrailService.rule(RULE_ID, pending.version, 'drafts');
+            if (alive) {
+              setDraft(stored.rule);
+              setDraftIssues(pending.problems || []);
+            }
+          } catch {
+            /* an unreadable draft is reported by the rules listing instead */
+          }
+        }
+      } catch (err) {
+        if (alive) setApiError(describeFailure(err));
+      }
+      try {
+        const listing = await guardrailService.integration();
+        if (alive) setIntegration(listing);
+      } catch {
+        if (alive) setIntegration({ status: 'unavailable', message: 'Integration status could not be read.' });
+      }
+      try {
+        const list = await incidentService.list();
+        if (alive) setIncidents(Array.isArray(list) ? list : []);
+      } catch {
+        /* the demonstration incident is enough without a configured incident store */
+      }
+    })();
+    return () => { alive = false; };
+  }, [runCheck]);
+
+  useEffect(() => { loadIncident(sourceIncidentId); }, [sourceIncidentId, loadIncident]);
+
+  useEffect(() => {
+    if (!focusIncidentId) return;
+    setSourceIncidentId(focusIncidentId);
+    setDraft(null);
+    onClearFocus?.();
+  }, [focusIncidentId, onClearFocus]);
+
+  const applyCase = (next) => {
+    setCaseId(next.id);
+    setPath(next.path);
+    setCode(next.content);
+    setBaseContent(next.base);
+    setPreview(null);
+    setTab('proposed');
+    runCheck({ nextPath: next.path, nextCode: next.content, nextBase: next.base, rule: activeRule });
   };
 
-  const handleApprove = async () => {
-    const numeric = Number(limit);
-    if (!Number.isFinite(numeric) || numeric <= 0) {
-      setNotice({ kind: 'error', text: 'Enter a positive whole number of connections before approving.' });
-      return;
-    }
-    setApproving(true);
+  const resetDemo = () => {
+    applyCase(DEMO_CASES[0]);
+    setSourceIncidentId(DEMO_INCIDENT_ID);
+    setShowReport(false);
+    setDraft(null);
+    setDraftIssues([]);
+    setNotice({ kind: 'info', text: 'Demonstration restored to its original state.' });
+  };
+
+  const handleCreateDraft = async () => {
+    setBusy('draft');
     setNotice(null);
     try {
-      const extraction = await guardrailService.extract({
-        report,
-        default_limit: Math.round(numeric),
+      const data = await guardrailService.saveDraft({
+        incident_id: sourceIncidentId,
+        allocation: Number(allocation) > 0 ? Number(allocation) : null,
+        allocation_source: allocationSource,
+        namespace: ENVIRONMENT,
+        deployment: SERVICE,
+        container: SERVICE,
+        rule_id: RULE_ID,
       });
-      const approval = await guardrailService.approve({
-        approved_limit: Math.round(numeric),
-        justifying_sentence: extraction?.justifying_sentence,
-        report,
-      });
-      setApprovedLimit(approval.approved_limit);
-      setApprovedValue(approval.approved_limit);
-      setNeedsLimit(Boolean(extraction?.needs_limit));
-      setSentence(approval.justifying_sentence || extraction?.justifying_sentence || '');
+      setDraft(data.rule);
+      setDraftMeta(data);
+      setDraftIssues(data.issues || []);
+      await refreshRules();
       setNotice({
-        kind: extraction?.needs_limit ? 'warn' : 'ok',
-        text: extraction?.needs_limit
-          ? `Report has no numeric limit — the ${approval.approved_limit} you entered is now the approved rule.`
-          : `Rule approved: max_db_connections ≤ ${approval.approved_limit}.`,
+        kind: data.ready_for_review ? 'ok' : 'warn',
+        text: !data.ready_for_review
+          ? 'Draft saved, but it is not ready for review. Resolve the listed problems.'
+          : data.reused
+            ? `Draft ${data.filename} is already awaiting review. Adopt it, or change the evidence or allocation to start a new version.`
+            : `Draft ${data.filename} saved for review. It is not enforced until it is adopted and merged.`,
       });
     } catch (err) {
-      // No local fallback: reporting a failed approval beats inventing one.
-      setNotice({ kind: 'error', text: `Could not approve the rule. ${describeFailure(err)}` });
+      setNotice({ kind: 'error', text: `Could not create the draft. ${describeFailure(err)}` });
     } finally {
-      setApproving(false);
+      setBusy(null);
     }
   };
 
-  const handleEvaluate = () => runCheck(code, approvedLimit);
+  const handleAdopt = async () => {
+    if (!draft) return;
+    setBusy('adopt');
+    setNotice(null);
+    try {
+      const data = await guardrailService.adopt({
+        rule: draft,
+        reviewed_by: [reviewer],
+        pull_request: 'local review',
+      });
+      const list = await refreshRules();
+      const saved = list.find(
+        (item) => item.rule_id === data.rule.rule_id && item.version === data.rule.version && item.source === 'rules',
+      ) || {
+        rule_id: data.rule.rule_id,
+        version: data.rule.version,
+        status: data.rule.status,
+        review: data.rule.review,
+        allocation: data.rule.allocation.connections,
+        target: data.rule.target,
+        incident: data.rule.incident,
+        evidence: data.rule.evidence,
+        assumptions: data.rule.assumptions,
+      };
+      setActiveRule(saved);
+      setAdoptedSignature(signature);
+      setDraft(null);
+      setDraftIssues([]);
+      setPreview(null);
+      setNotice({
+        kind: 'ok',
+        text: `Adopted ${saved.rule_id} v${saved.version}. ${data.commit_command}`,
+      });
+      runCheck({ nextPath: path, nextCode: code, nextBase: baseContent, rule: saved });
+    } catch (err) {
+      setNotice({ kind: 'error', text: `Could not adopt the rule. ${describeFailure(err)}` });
+    } finally {
+      setBusy(null);
+    }
+  };
 
-  const flaggedLine = result?.flagged_line?.line_number ?? null;
-  const approved = approvedValue === approvedLimit;
+  const handlePreviewFix = () => {
+    const fix = suggestFix(code, result?.calculation);
+    if (!fix) {
+      setNotice({ kind: 'warn', text: 'The suggested fix could not be located in this file; edit the pool setting manually.' });
+      return;
+    }
+    setPreview({ before: code, after: fix.content, value: fix.value, lineNumber: fix.lineNumber });
+    setCode(fix.content);
+    runCheck({ nextPath: path, nextCode: fix.content, nextBase: baseContent, rule: activeRule });
+  };
+
+  const handleDiscardPreview = () => {
+    if (!preview) return;
+    const restored = preview.before;
+    setPreview(null);
+    setCode(restored);
+    setTab('proposed');
+    runCheck({ nextPath: path, nextCode: restored, nextBase: baseContent, rule: activeRule });
+  };
+
+  const integrationLabel = (() => {
+    if (!integration) return 'GitHub · checking…';
+    if (integration.status === 'connected' && integration.check) {
+      const state = integration.check.conclusion || integration.check.state || 'unknown';
+      return `GitHub · ${state}`;
+    }
+    if (integration.status === 'pending') return 'GitHub · no run yet';
+    if (integration.status === 'unconfigured') return 'GitHub · not connected';
+    return 'GitHub · unavailable';
+  })();
+
+  const integrationTone = integration?.status === 'connected'
+    ? (integration.check?.conclusion === 'success' ? 'ok' : integration.check?.conclusion ? 'crit' : 'warn')
+    : 'warn';
 
   return (
-    <div className="gr-shell">
-      <div className="gr-topbar">
-        <div className="gr-ident">
-          <ShieldCheck size={15} />
-          <div>
-            <h1 className="gr-title">PR / Deploy Guardrail</h1>
-            <p className="gr-sub">
-              A past outage becomes one hard number. Every deploy is checked against it — no model, no guessing.
-            </p>
+    <div className="dc-shell">
+      <header className="dc-header">
+        <div className="dc-header-ident">
+          <h1>Deploy check</h1>
+          <p>Proposed Kubernetes change checked against the connection allocation reserved for this service.</p>
+        </div>
+        <div className="dc-header-actions">
+          <div className="dc-meta" aria-label="Check context">
+            <span><em>Service</em> {SERVICE}</span>
+            <span><em>Environment</em> {ENVIRONMENT}</span>
+            <span><em>Rule</em> {activeRule ? `v${activeRule.version}` : 'none'}</span>
+            <span><em>Revision</em> {result?.file?.revision || '—'}</span>
           </div>
+          <button
+            type="button"
+            className="hw-btn dark dc-primary"
+            onClick={() => runCheck({ nextPath: path, nextCode: code, nextBase: baseContent, rule: activeRule })}
+            disabled={evaluating || !activeRule}
+          >
+            {evaluating ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+            Check proposed change
+          </button>
         </div>
-        <div className="gr-topbar-meta">
-          <span className="mono-tag">
-            <span className={`led ${result?.verdict === 'FAIL' ? 'crit' : result?.verdict === 'PASS' ? 'ok' : 'warn'}`} />
-            {result ? result.verdict : 'IDLE'}
-          </span>
-          <span className="mono-tag">rule · {approvedLimit} conns</span>
-          <span className="screw" aria-hidden="true" />
-        </div>
+      </header>
+
+      <div className="dc-statusbar">
+        <StatePill state={checkState} />
+        {stale && <span className="dc-status-note">Inputs changed since the last check</span>}
+        <span className={`dc-integration dc-integration-${integrationTone}`}>
+          <Github size={12} /> {integrationLabel}
+        </span>
+        {integration?.message && integration.status !== 'connected' && (
+          <span className="dc-integration-note">{integration.message}</span>
+        )}
+        {integration?.check?.html_url && (
+          <a className="dc-integration-link" href={integration.check.html_url} target="_blank" rel="noreferrer">
+            Open check <ExternalLink size={11} />
+          </a>
+        )}
+        <span className="dc-demo-tag">Demo configuration</span>
       </div>
 
-      <AnimatePresence>
-        {notice && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className={`gr-notice gr-notice-${notice.kind}`}
-          >
-            {notice.kind === 'error' ? <AlertTriangle size={12} /> : notice.kind === 'warn' ? <FileWarning size={12} /> : <CheckCircle2 size={12} />}
-            <span>{notice.text}</span>
-            <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">×</button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {notice && (
+        <div className={`dc-notice dc-notice-${notice.kind}`} role="status">
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">×</button>
+        </div>
+      )}
 
-      <div className="gr-grid">
-        {/* ── 1 · past outage ── */}
-        <section className="hw-bay gr-panel">
-          <PanelHead led="warn" title="past outage report" detail="rule source" icon={Quote} />
+      <div className="dc-grid">
+        {/* ── left: incident evidence + rule ── */}
+        <section className="dc-panel" aria-labelledby="dc-evidence-title">
+          <div className="dc-panel-head">
+            <h2 id="dc-evidence-title">Incident evidence</h2>
+            <span className="dc-panel-tag">Rule source</span>
+          </div>
 
-          <textarea
-            className="gr-report"
-            value={report}
-            onChange={(e) => setReport(e.target.value)}
-            spellCheck={false}
-            aria-label="Past outage report"
-          />
-
-          <div className="gr-limit">
-            <div className="gr-limit-head">
-              <span className="hw-label">rule constraint</span>
-              <span className="mono-tag">{sentence ? 'pinned from report' : 'not yet approved'}</span>
-            </div>
-            <div className="gr-limit-row">
-              <code className="gr-param">max_db_connections</code>
-              <span className="gr-op">≤</span>
-              <input
-                className="gr-limit-input"
-                type="number"
-                min="1"
-                step="1"
-                value={limit}
-                onChange={(e) => setLimit(e.target.value)}
-                aria-label="Approved connection limit"
-              />
-              <span className="mono-tag">conns</span>
-            </div>
-            <button
-              type="button"
-              onClick={handleApprove}
-              disabled={approving}
-              className="hw-btn gr-approve"
-            >
-              {approving ? <Loader2 size={12} className="animate-spin" /> : <Lock size={12} />}
-              {approving ? 'Approving…' : 'Approve Rule'}
-            </button>
-            <p className="gr-justify">
-              <span className="hw-label">justifying sentence</span>
-              {sentence || 'Approve the rule to pin the exact sentence from the report.'}
+          <div className="dc-incident">
+            <h3>{ruleIncident?.title || incident?.title || 'No incident selected'}</h3>
+            <p className="dc-muted">
+              {formatDate(ruleIncident?.resolved_at || incident?.resolved_at)} · {SERVICE} · {ENVIRONMENT}
+              {ruleIncident?.note ? ' · demo data' : ''}
             </p>
-            {needsLimit && (
-              <p className="gr-hint">
-                <FileWarning size={11} /> The report omitted a numeric limit — the value you approved is now the rule.
+          </div>
+
+          {evidence?.quote ? (
+            <blockquote className="dc-evidence">
+              <p>{evidence.quote}</p>
+              <footer>{evidence.reference}</footer>
+            </blockquote>
+          ) : (
+            <p className="dc-inline-error" role="alert">
+              This rule has no recorded evidence, so it cannot be trusted as a constraint.
+            </p>
+          )}
+
+          {activeRule && !draft && sourceIncidentId !== activeRule.incident?.id && (
+            <p className="dc-muted dc-small">
+              The evidence above belongs to the adopted rule. Creating a draft records the selected incident
+              {incident?.title ? ` (${incident.title})` : ''} as its source instead.
+            </p>
+          )}
+
+          {incidentError && <p className="dc-inline-error">{incidentError}</p>}
+
+          <div className="dc-rulebox">
+            <dl className="dc-facts dc-facts-rule">
+              <div><dt>Allocation</dt><dd>{activeRule?.allocation ?? '—'} conns</dd></div>
+              <div><dt>Rule</dt><dd>{activeRule ? `${activeRule.rule_id} v${activeRule.version}` : 'none adopted'}</dd></div>
+              <div><dt>Review</dt><dd>{activeRule?.review?.status || '—'}</dd></div>
+              <div><dt>Source</dt><dd>{activeRule?.source_path?.split(/[\\/]/).pop() || '—'}</dd></div>
+            </dl>
+            {activeRule?.allocation_source && <p className="dc-muted dc-small">{activeRule.allocation_source}</p>}
+            <div className="dc-links">
+              <button
+                type="button"
+                className="dc-link"
+                onClick={() => setShowReport((value) => !value)}
+                aria-expanded={showReport}
+              >
+                {showReport ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                {showReport ? 'Hide incident' : 'Read incident'}
+              </button>
+              <button type="button" className="dc-link" onClick={() => onOpenIncidents?.()}>
+                <ExternalLink size={12} /> Open in Incidents
+              </button>
+            </div>
+          </div>
+
+          {showReport && (
+            <div className="dc-report">
+              {incident?.events?.length ? (
+                <ol>
+                  {incident.events.map((event) => (
+                    <li key={event.id}>
+                      <span className="dc-report-meta">{event.type} · {event.actor}</span>
+                      <p>{event.content}</p>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p className="dc-muted">The full report is not available locally for this incident.</p>
+              )}
+            </div>
+          )}
+
+          <div className="dc-draft">
+            <div className="dc-panel-head">
+              <h2>{draft ? 'Draft rule' : activeRule ? 'Update the rule' : 'Create a rule'}</h2>
+              <span className="dc-panel-tag">{draft ? `v${draft.version} · awaiting review` : 'Writes a reviewable file'}</span>
+            </div>
+
+            <Field label="Evidence source" htmlFor="dc-source">
+              <select
+                id="dc-source"
+                value={sourceIncidentId}
+                onChange={(event) => {
+                  setSourceIncidentId(event.target.value);
+                  setDraft(null);
+                  setDraftIssues([]);
+                }}
+              >
+                <option value={DEMO_INCIDENT_ID}>Demonstration incident · bundled fixture</option>
+                {incidents
+                  .filter((item) => item.id !== DEMO_INCIDENT_ID)
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>{item.title} · {item.status}</option>
+                  ))}
+              </select>
+            </Field>
+
+            <div className="dc-field-row">
+              <Field label="Allocation (connections)" htmlFor="dc-allocation">
+                <input
+                  id="dc-allocation"
+                  type="number"
+                  min="1"
+                  value={allocation}
+                  onChange={(event) => setAllocation(event.target.value)}
+                  aria-invalid={!(Number(allocation) > 0)}
+                />
+              </Field>
+              <Field label="Reviewer" htmlFor="dc-reviewer">
+                <input id="dc-reviewer" value={reviewer} onChange={(event) => setReviewer(event.target.value)} />
+              </Field>
+            </div>
+            {!(Number(allocation) > 0) && (
+              <p className="dc-field-error" role="alert">Enter the service's reserved connection count before creating a rule.</p>
+            )}
+            <Field label="Allocation source" htmlFor="dc-allocation-source">
+              <input
+                id="dc-allocation-source"
+                value={allocationSource}
+                onChange={(event) => setAllocationSource(event.target.value)}
+              />
+            </Field>
+
+            <div className="dc-actions">
+              <button type="button" className="hw-btn" onClick={handleCreateDraft} disabled={busy !== null || !(Number(allocation) > 0)}>
+                {busy === 'draft' ? <Loader2 size={12} className="animate-spin" /> : <FileCode2 size={12} />}
+                Create draft rule
+              </button>
+              <button
+                type="button"
+                className="hw-btn dark"
+                onClick={handleAdopt}
+                disabled={busy !== null || !draft || draftIssues.length > 0}
+              >
+                {busy === 'adopt' ? <Loader2 size={12} className="animate-spin" /> : <Lock size={12} />}
+                Review &amp; adopt
+              </button>
+            </div>
+
+            {reviewInvalidated && (
+              <p className="dc-field-error">
+                Evidence or rule inputs changed after adoption, so the review no longer covers them. Create a new draft version.
               </p>
+            )}
+
+            {draft && (
+              <div className="dc-draft-card">
+                <p className="dc-draft-title">
+                  {draft.rule_id} v{draft.version} · <strong>awaiting review</strong>
+                </p>
+                {draftIssues.length > 0 ? (
+                  <ul className="dc-issues">
+                    {draftIssues.map((issue) => <li key={issue.code}>{issue.message}</li>)}
+                  </ul>
+                ) : (
+                  <p className="dc-muted dc-small">
+                    Evidence and allocation recorded. Adopting writes the active rule; merge it to the base branch to enforce it in CI.
+                  </p>
+                )}
+              </div>
             )}
           </div>
         </section>
 
-        {/* ── 2 · proposed change ── */}
-        <section className="hw-bay gr-panel">
-          <PanelHead led="live" title="proposed change" detail={`${lineCount} lines`} icon={Database} />
+        {/* ── center: proposed configuration ── */}
+        <section className="dc-panel" aria-labelledby="dc-config-title">
+          <div className="dc-panel-head">
+            <h2 id="dc-config-title">Proposed configuration</h2>
+            <span className="dc-panel-tag">{lineCount} lines</span>
+          </div>
 
-          <div className="gr-presets">
-            {PRESETS.map((preset) => (
+          <div className="dc-cases" role="group" aria-label="Demonstration cases">
+            {DEMO_CASES.map((item) => (
               <button
-                key={preset.id}
+                key={item.id}
                 type="button"
-                onClick={() => applyPreset(preset)}
-                className={`gr-preset ${activePreset === preset.id ? 'active' : ''}`}
-                title={preset.hint}
+                onClick={() => applyCase(item)}
+                className={`dc-case ${caseId === item.id ? 'active' : ''}`}
+                aria-pressed={caseId === item.id}
               >
-                <span>{preset.label}</span>
-                <em>{preset.hint}</em>
+                <span>{item.label}</span>
+                <em>{item.description}</em>
               </button>
             ))}
           </div>
+          <p className="dc-muted dc-small">Demo configurations and incidents are bundled fixtures, not production data.</p>
 
-          <div className="gr-editor">
-            <div className="gr-gutter" ref={gutterRef} aria-hidden="true">
-              {Array.from({ length: lineCount }, (_, i) => (
-                <span key={i} className={flaggedLine === i + 1 ? 'flag' : ''}>{i + 1}</span>
-              ))}
-            </div>
-            <textarea
-              className="gr-code"
-              value={code}
-              spellCheck={false}
-              wrap="off"
-              onChange={(e) => { setCode(e.target.value); setActivePreset(null); }}
-              onScroll={(e) => { if (gutterRef.current) gutterRef.current.scrollTop = e.target.scrollTop; }}
-              aria-label="Proposed deployment change"
-            />
-          </div>
+          <Field label="File" htmlFor="dc-path">
+            <input id="dc-path" value={path} onChange={(event) => setPath(event.target.value)} />
+          </Field>
 
-          <div className="gr-run-row">
-            <button type="button" onClick={handleEvaluate} disabled={evaluating} className="hw-btn dark gr-run">
-              {evaluating ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
-              {evaluating ? 'Evaluating…' : 'Run Guardrail Check'}
-              <ArrowRight size={11} />
+          <div className="dc-tabs" role="tablist" aria-label="Configuration view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'proposed'}
+              className={tab === 'proposed' ? 'active' : ''}
+              onClick={() => setTab('proposed')}
+            >
+              Proposed file
             </button>
-            <span className="mono-tag">apps/api · pre-merge</span>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'diff'}
+              className={tab === 'diff' ? 'active' : ''}
+              onClick={() => setTab('diff')}
+            >
+              Changes vs base
+            </button>
           </div>
+
+          {tab === 'proposed' ? (
+            <div className="dc-editor">
+              <div className="dc-gutter" ref={gutterRef} aria-hidden="true">
+                {Array.from({ length: lineCount }, (_, index) => (
+                  <span key={index} className={flaggedLine === index + 1 ? 'flag' : ''}>{index + 1}</span>
+                ))}
+              </div>
+              <textarea
+                className="dc-code"
+                value={code}
+                spellCheck={false}
+                wrap="off"
+                aria-label="Proposed deployment configuration"
+                onChange={(event) => {
+                  setCode(event.target.value);
+                  setCaseId(null);
+                  if (preview) setPreview(null);
+                }}
+                onScroll={(event) => { if (gutterRef.current) gutterRef.current.scrollTop = event.target.scrollTop; }}
+              />
+            </div>
+          ) : (
+            <div className="dc-diff" role="table" aria-label="Changes from base revision">
+              {diffRows.map((row, index) => (
+                <div
+                  key={`${row.type}-${index}`}
+                  className={`dc-diff-row dc-diff-${row.type} ${flaggedLine && (row.headNo === flaggedLine) ? 'flag' : ''}`}
+                  role="row"
+                >
+                  <span className="dc-diff-no">{row.baseNo || ''}</span>
+                  <span className="dc-diff-no">{row.headNo || ''}</span>
+                  <span className="dc-diff-sign">{row.type === 'add' ? '+' : row.type === 'del' ? '−' : ' '}</span>
+                  <code>{row.text || ' '}</code>
+                </div>
+              ))}
+              {diffRows.every((row) => row.type === 'same') && (
+                <p className="dc-muted dc-small">No changes from the base revision.</p>
+              )}
+            </div>
+          )}
+
+          {preview ? (
+            <div className="dc-preview-banner">
+              <span>
+                Preview: pool set to <code>{preview.value}</code> on line {preview.lineNumber || '—'}. Keep or discard it from the result panel.
+              </span>
+            </div>
+          ) : (
+            <p className="dc-muted dc-small">
+              Editing this file clears the previous verdict. The check always reads the complete proposed file above.
+            </p>
+          )}
         </section>
 
-        {/* ── 3 · verdict ── */}
-        <section className="hw-bay gr-panel">
-          <PanelHead
-            led={result?.verdict === 'FAIL' ? 'crit' : result?.verdict === 'PASS' ? 'ok' : 'warn'}
-            title="deterministic verdict"
-            icon={ShieldCheck}
-          />
-          <div className="gr-verdict-scroll">
-            <VerdictCard
+        {/* ── right: result ── */}
+        <section className="dc-panel dc-panel-result" aria-labelledby="dc-result-title">
+          <div className="dc-panel-head">
+            <h2 id="dc-result-title">Result</h2>
+            <StatePill state={checkState} compact />
+          </div>
+          <div className="dc-result-scroll">
+            <VerdictPanel
+              state={checkState}
               result={result}
-              approvedLimit={approvedLimit}
-              approved={approved}
-              error={checkError}
+              error={apiError}
+              rule={activeRule}
+              revision={result?.file?.revision}
+              stale={stale}
+              checking={evaluating}
+              preview={preview}
+              onRetry={() => runCheck({ nextPath: path, nextCode: code, nextBase: baseContent, rule: activeRule })}
+              onCheck={() => runCheck({ nextPath: path, nextCode: code, nextBase: baseContent, rule: activeRule })}
+              onPreviewFix={handlePreviewFix}
+              onApplyPreview={() => setPreview(null)}
+              onDiscardPreview={handleDiscardPreview}
             />
+          </div>
+          <div className="dc-result-foot">
+            <button type="button" className="dc-link" onClick={resetDemo}>
+              <RotateCcw size={12} /> Reset demo
+            </button>
+            <span className="dc-muted dc-small">
+              {rules.length} rule file{rules.length === 1 ? '' : 's'} on disk
+            </span>
           </div>
         </section>
       </div>

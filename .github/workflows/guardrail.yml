@@ -1,0 +1,56 @@
+name: deploy-guardrail
+
+# Enforces the capacity rules adopted on the base branch. Pull requests are
+# treated as data: the checker and the rules are read from the base branch, so a
+# PR cannot relax the rule it is checked against.
+
+on:
+  pull_request:
+    paths:
+      - "**/*.yaml"
+      - "**/*.yml"
+      - ".dejavu/rules/**"
+      - "tools/dejavu_guardrail.py"
+      - "backend/app/guardrails/**"
+      - ".github/workflows/guardrail.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  capacity-guardrail:
+    name: capacity guardrail
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the checker's only dependency
+        run: python -m pip install --quiet pyyaml
+
+      - name: Fetch the base branch
+        run: |
+          git fetch --no-tags origin \
+            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+
+      - name: Read the trusted checker and rules from the base branch
+        run: |
+          mkdir -p .guardrail-base
+          git archive "origin/${{ github.base_ref }}" \
+            .dejavu tools backend/app | tar -x -C .guardrail-base
+
+      - name: Evaluate the proposed deployment
+        run: |
+          python .guardrail-base/tools/dejavu_guardrail.py check \
+            --rules .guardrail-base/.dejavu/rules \
+            --rule checkout-db-pool-budget \
+            --base "origin/${{ github.base_ref }}" \
+            --head . \
+            --github

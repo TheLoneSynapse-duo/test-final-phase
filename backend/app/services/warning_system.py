@@ -39,6 +39,14 @@ class WarningSystem:
             limit=5,
         )
 
+        # The live incident is not its own historical evidence: drop it before
+        # deciding whether retrieval actually found a past match.
+        similar_actions = [
+            match
+            for match in (similar_actions or [])
+            if str(match.get("incident_id")) != str(new_event.incident_id)
+        ]
+
         if not similar_actions:
             similar_actions = await self._text_fallback_similar_actions(new_event)
 

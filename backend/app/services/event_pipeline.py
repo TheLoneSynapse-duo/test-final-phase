@@ -165,11 +165,21 @@ class EventPipeline:
     ) -> dict:
         try:
             redacted_text, sanitized_image = self.privacy.process_screen_capture(image_data)
+            redacted_text = (redacted_text or "").strip()
 
-            extractions = await self.gemini.extract_events_from_image(sanitized_image, redacted_text)
+            if not redacted_text and not sanitized_image:
+                logger.warning(
+                    "Screen capture produced nothing after local redaction; nothing is sent to the model"
+                )
+                return {"events": [], "warnings": [], "co_responder": None}
 
-            if not extractions:
-                extractions = await self.gemini.extract_events_from_image(image_data, "")
+            # Privacy: only locally redacted content leaves the machine. The raw
+            # upload is never retried through the model, and the redacted OCR text
+            # is always part of the outbound context.
+            if sanitized_image:
+                extractions = await self.gemini.extract_events_from_image(sanitized_image, redacted_text)
+            else:
+                extractions = await self.gemini.extract_events_from_text(redacted_text, source.value)
 
             events = []
             warnings = []
@@ -177,12 +187,18 @@ class EventPipeline:
             for extraction in extractions:
                 event_actor = actor or extraction.actor or "system"
 
+                # Second redaction pass: what gets embedded and persisted must be
+                # clean even if the model echoed something it saw.
+                content = self._redact_extraction(extraction.content)
+                if not content:
+                    continue
+
                 event_data = {
                     "incident_id": incident_id,
                     "source": source.value,
                     "actor": event_actor,
                     "type": extraction.type.value,
-                    "content": extraction.content,
+                    "content": content,
                     "embedding": await self.embedding.get_embedding(extraction.content),
                     "confidence": extraction.confidence,
                     "references_prior_event": extraction.references_prior_event,
@@ -219,6 +235,14 @@ class EventPipeline:
         except Exception as e:
             logger.error(f"Image event processing failed: {e}", exc_info=True)
             return {"events": [], "warnings": [], "co_responder": None}
+
+    def _redact_extraction(self, text: str) -> str:
+        try:
+            redacted, _ = self.privacy.redact_text(text or "")
+            return (redacted or "").strip()
+        except Exception:
+            logger.warning("Redaction of extracted screen content failed; dropping the text")
+            return ""
 
     async def _handle_warning(self, incident_id: UUID, warning: dict):
         try:

@@ -1,0 +1,46 @@
+{
+  "id": "INC-2026-03-14-CHECKOUT-POOL",
+  "title": "Checkout API 500s — database pool saturation during rollout",
+  "status": "resolved",
+  "started_at": "2026-03-14T14:07:00Z",
+  "resolved_at": "2026-03-14T14:48:00Z",
+  "source": "demonstration fixture (bundled with the repository, not live Supabase data)",
+  "evidence_event_id": "event-checkout-pool-rollout",
+  "events": [
+    {
+      "id": "event-checkout-pool-alert",
+      "timestamp": "2026-03-14T14:09:00Z",
+      "type": "observation",
+      "actor": "monitoring-bot",
+      "content": "checkout-api 500 rate 0.2% → 61% during the v2.14.0 rollout; postgres-primary reports 158 of 160 reserved checkout connections in use."
+    },
+    {
+      "id": "event-checkout-pool-hypothesis",
+      "timestamp": "2026-03-14T14:12:00Z",
+      "type": "hypothesis",
+      "actor": "riyad",
+      "content": "The rollout raised replicas from 2 to 13 and pool size from 10 to 15, so the new revision asks for far more connections than checkout is allowed to hold."
+    },
+    {
+      "id": "event-checkout-pool-rollout",
+      "timestamp": "2026-03-14T14:16:00Z",
+      "type": "action",
+      "actor": "anika",
+      "content": "Rollout scaled checkout-api to 13 replicas with maxSurge 4 and DB_POOL_SIZE=15, so 17 pods offered 255 connections against the 160 reserved for checkout on postgres-primary."
+    },
+    {
+      "id": "event-checkout-pool-rollback",
+      "timestamp": "2026-03-14T14:31:00Z",
+      "type": "intervention",
+      "actor": "anika",
+      "content": "Paused the rollout and rolled checkout-api back to v2.13.2 with 2 replicas and DB_POOL_SIZE=10."
+    },
+    {
+      "id": "event-checkout-pool-recovered",
+      "timestamp": "2026-03-14T14:48:00Z",
+      "type": "outcome",
+      "actor": "monitoring-bot",
+      "content": "Rollback complete: checkout connections back to 20, 500 rate returned to 0.2%, latency p99 back to 340ms. Incident resolved."
+    }
+  ]
+}

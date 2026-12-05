@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+    # gemini-embedding-001 is GA (retired: gemini-embedding-exp-03-07).
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 
     # Optional: Policy & DPI Security Proxy. Use the OpenAI-compatible prefix on the proxy,
     # e.g. http://127.0.0.1:8080/v1beta/openai  (see README). Embeddings still use google-generativeai.
