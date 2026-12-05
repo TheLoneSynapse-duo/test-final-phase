@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from ..guardrails import capacity
 from ..guardrails.evaluator import evaluate as run_evaluate
+from ..guardrails.notifications import deliver, CheckEvent, _build_message, _send_slack, NotificationPreferences, _event_id, _delivery_id
 from ..guardrails.rules import (
     RuleError,
     build_draft,
@@ -579,3 +580,26 @@ async def integration_status():
         "html_url": latest.get("html_url"),
     }
     return payload
+
+
+# ── notification routes ─────────────────────────────────────────────────────────
+
+@router.post("/notifications/preferences", response_model=NotificationPreferences)
+async def save_notification_preferences(payload: NotificationPreferences):
+    from ..guardrails.notifications import MemoryPreferencesStore as _store
+    await _store.save(payload)
+    return payload
+
+
+@router.post("/notifications/preferences/test", response_model=dict)
+async def test_notification_preferences(payload: NotificationPreferences):
+    from ..guardrails.notifications import MemoryPreferencesStore as _store, _test_delivery, _build_message, _send_slack
+    await _store.save(payload)
+    result = await _test_delivery(payload)
+    return result
+
+
+@router.get("/notifications/preferences", response_model=NotificationPreferences)
+async def get_notification_preferences():
+    from ..guardrails.notifications import MemoryPreferencesStore as _store
+    return await _store.load()
