@@ -204,6 +204,9 @@ class EventPipeline:
     async def _experience_advice(self, incident_id, event, all_events):
         # Advisory outages must not discard the incident event or existing warnings.
         try:
+            incident = await self.memory.get_incident(incident_id)
+            if not incident or getattr(incident.status, "value", incident.status) != "active":
+                return []
             from ..routes.experiences import _get_advisor
             advisor = await _get_advisor()
             matches = await advisor.match(incident_id, event.content, [
@@ -284,8 +287,9 @@ class EventPipeline:
         if not settings.SLACK_BOT_TOKEN:
             return
         try:
-            client = WebClient(token=settings.SLACK_BOT_TOKEN)
-            client.chat_postMessage(
+            client = WebClient(token=settings.SLACK_BOT_TOKEN, timeout=5, retry_handlers=[])
+            await asyncio.to_thread(
+                client.chat_postMessage,
                 channel=settings.SLACK_INCIDENT_CHANNEL,
                 text=text,
                 unfurl_links=False,

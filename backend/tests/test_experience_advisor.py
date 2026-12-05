@@ -222,7 +222,8 @@ def test_pipeline_records_advisory_and_broadcasts_without_enforcement(setup, mon
     pipeline = EventPipeline.__new__(EventPipeline)
     event = Event(incident_id=UUID(INCIDENT), type=EventType.ACTION, source=EventSource.SLACK,
                   content=ACTION, actor="synthetic-engineer")
-    pipeline.memory = SimpleNamespace(create_event=AsyncMock(return_value=event), get_events=AsyncMock(return_value=[event]))
+    pipeline.memory = SimpleNamespace(create_event=AsyncMock(return_value=event), get_events=AsyncMock(return_value=[event]),
+                                      get_incident=AsyncMock(return_value=SimpleNamespace(status="active")))
     pipeline.embedding = SimpleNamespace(get_embedding=AsyncMock(return_value=[1.0, 0.0]))
     pipeline.warning_system = SimpleNamespace(check_for_warnings=AsyncMock(return_value=None))
     pipeline.gemini = SimpleNamespace(extract_events_from_text=AsyncMock(return_value=[SimpleNamespace(
@@ -245,3 +246,41 @@ def test_pipeline_records_advisory_and_broadcasts_without_enforcement(setup, mon
     assert len(result["events"]) == 1
     assert result["experience_warnings"] == []
     assert broadcast.call_args.args[1]["type"] == "experience_advisor_status"
+
+
+@pytest.mark.parametrize("incident", [None, SimpleNamespace(status="resolved")])
+def test_resolved_or_missing_incident_never_emits_new_advice(setup, incident):
+    _, advisor, _ = setup
+    pipeline = EventPipeline.__new__(EventPipeline)
+    pipeline.memory = SimpleNamespace(get_incident=AsyncMock(return_value=incident))
+    result = asyncio.run(pipeline._experience_advice(UUID(INCIDENT), SimpleNamespace(content=ACTION), []))
+    assert result == []
+    assert not advisor.local[WARNINGS]
+
+
+@pytest.mark.parametrize("delivery", ["pipeline", "warning", "co_responder"])
+def test_slow_channel_delivery_keeps_the_event_loop_responsive(monkeypatch, delivery):
+    import threading
+    from app.services import event_pipeline
+    from app.services import slack_listener
+    released = threading.Event()
+    outcome = []
+    def send(**kwargs):
+        outcome.append(released.wait(timeout=0.5))
+    monkeypatch.setattr(settings, "SLACK_BOT_TOKEN", "synthetic-token")
+    module = event_pipeline if delivery == "pipeline" else slack_listener
+    monkeypatch.setattr(module, "WebClient", lambda **_: SimpleNamespace(chat_postMessage=send))
+    async def check():
+        if delivery == "pipeline":
+            pipeline = EventPipeline.__new__(EventPipeline)
+            call = pipeline._post_to_slack("Synthetic advice")
+        else:
+            listener = slack_listener.SlackListener.__new__(slack_listener.SlackListener)
+            method = listener.post_warning_to_channel if delivery == "warning" else listener.post_co_responder_to_channel
+            call = method("Synthetic advice", "synthetic-channel")
+        task = asyncio.create_task(call)
+        await asyncio.sleep(0.02)
+        released.set()
+        await task
+    asyncio.run(check())
+    assert outcome == [True]

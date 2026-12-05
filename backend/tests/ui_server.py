@@ -43,7 +43,8 @@ async def save_event(data):
 
 # Production pipeline and advisor, deterministic external-provider boundaries only.
 pipeline = EventPipeline.__new__(EventPipeline)
-pipeline.memory = SimpleNamespace(create_event=save_event, get_events=AsyncMock(side_effect=lambda _: list(recorded_events)))
+pipeline.memory = SimpleNamespace(create_event=save_event, get_events=AsyncMock(side_effect=lambda _: list(recorded_events)),
+                                  get_incident=AsyncMock(return_value=SimpleNamespace(status="active")))
 pipeline.embedding = SimpleNamespace(get_embedding=AsyncMock(return_value=[1.0, 0.0]))
 pipeline.warning_system = SimpleNamespace(check_for_warnings=AsyncMock(return_value=None))
 pipeline.prediction_service = SimpleNamespace(generate_prediction=AsyncMock(return_value=None))

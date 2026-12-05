@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Optional, Callable, Awaitable
 from uuid import UUID
@@ -114,8 +115,9 @@ class SlackListener:
 
     async def post_warning_to_channel(self, warning_message: str, channel: str):
         try:
-            client = WebClient(token=settings.SLACK_BOT_TOKEN)
-            client.chat_postMessage(
+            client = WebClient(token=settings.SLACK_BOT_TOKEN, timeout=5, retry_handlers=[])
+            await asyncio.to_thread(
+                client.chat_postMessage,
                 channel=channel,
                 text=f"⚠️ *DejaVu Ops Warning*\n\n{warning_message}",
                 unfurl_links=False,
@@ -125,8 +127,9 @@ class SlackListener:
 
     async def post_co_responder_to_channel(self, message: str, channel: str):
         try:
-            client = WebClient(token=settings.SLACK_BOT_TOKEN)
-            client.chat_postMessage(
+            client = WebClient(token=settings.SLACK_BOT_TOKEN, timeout=5, retry_handlers=[])
+            await asyncio.to_thread(
+                client.chat_postMessage,
                 channel=channel,
                 text=f"🧠 {message}",
                 unfurl_links=False,
