@@ -8,7 +8,6 @@ import threading
 from .config import settings
 from .routes import incidents, events, postmortems, websocket, demo, predictions, guardrails, experiences
 from .guardrails.notifications import NotificationDispatcher, DeliveryState
-from .guardrails.notification_storage import _build_supabase_stores
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -59,8 +58,8 @@ async def lifespan(app: FastAPI):
     logger.info("Starting DejaVu Ops...")
 
     # Create notification stores (Supabase-backed when configured)
-    prefs_store, event_store, delivery_store, pr_revision_store = _build_supabase_stores()
-    dispatcher = NotificationDispatcher(prefs_store, delivery_store, event_store)
+    # Share the exact stores used by the ingest/preferences HTTP routes.
+    dispatcher = guardrails._notification_dispatcher()
 
     # Seed demo experiences into the experience library
     try:
@@ -93,28 +92,10 @@ async def lifespan(app: FastAPI):
             except asyncio.TimeoutError:
                 pass
 
-    async def _bg_retry_worker():
-        """Check for deliveries whose retry time has arrived."""
-        while not _bg_stop.is_set():
-            try:
-                now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
-                results = await dispatcher.dispatch_pending(until=now)
-                if results:
-                    logger.info("Background retry worker processed %d retries", len(results))
-            except Exception as exc:
-                logger.error("Background retry worker error: %s", exc)
-
-            try:
-                await asyncio.wait_for(_bg_stop.wait(), timeout=10.0)
-            except asyncio.TimeoutError:
-                pass
-
     # Start workers
     if settings.SLACK_BOT_TOKEN:
         logger.info("Starting background notification delivery workers...")
-        worker1 = asyncio.create_task(_bg_dispatch_worker())
-        worker2 = asyncio.create_task(_bg_retry_worker())
-        _bg_workers = [worker1, worker2]
+        _bg_workers = [asyncio.create_task(_bg_dispatch_worker())]
     else:
         logger.info("SLACK_BOT_TOKEN not configured; background delivery workers not started.")
 

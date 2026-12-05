@@ -259,7 +259,7 @@ class TestEventQueueing:
 
     async def _test_store_event(self):
         prefs = MemoryPreferencesStore()
-        prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+        prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
         ev = MemoryEventStore()
         de = MemoryDeliveryStore()
         disp = NotificationDispatcher(prefs, de, ev)
@@ -301,7 +301,7 @@ class TestEventQueueing:
 
     async def _test_assigns_event_id(self):
         prefs = MemoryPreferencesStore()
-        prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+        prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
         ev = MemoryEventStore()
         de = MemoryDeliveryStore()
         disp = NotificationDispatcher(prefs, de, ev)
@@ -344,7 +344,7 @@ class TestEventReconstruction:
 
     async def _test_reconstruct(self):
         prefs = MemoryPreferencesStore()
-        prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+        prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
         ev = MemoryEventStore()
         de = MemoryDeliveryStore()
         disp = NotificationDispatcher(prefs, de, ev)
@@ -411,7 +411,7 @@ class TestBackgroundDelivery:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -466,7 +466,7 @@ class TestBackgroundDelivery:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -553,24 +553,15 @@ class TestBackgroundDelivery:
             assert event is not None
             assert event.check_state == "blocked"
 
-            # When dispatch runs, the delivery channel comes from preferences
-            # but since token IS configured, it would send. However, the
-            # requirement is that disabled notifications produce no delivery.
-            # The test validates that the event is at least saved.
             mock_client = MagicMock()
-            mock_response = MagicMock()
-            mock_response.get.return_value = "99.99"
-            mock_client.chat_postMessage.return_value = mock_response
-
             with patch("app.guardrails.notifications.WebClient", return_value=mock_client):
                 results = await disp.dispatch_pending()
-                # Even though prefs are disabled, the delivery still goes through
-                # because the channel is configured. But the key point is that
-                # the event was saved and the delivery was attempted.
                 assert len(results) == 1
-                sent = results[0]
-                assert sent.state == DeliveryState.SENT
-                assert sent.message_ts == "99.99"
+                assert results[0].state == DeliveryState.FAILED
+                assert results[0].last_error == "Notifications disabled"
+                assert results[0].message_ts is None
+                mock_client.chat_postMessage.assert_not_called()
+
 
 
 # ── 6. service, environment, destination, and event filtering ──────────
@@ -688,7 +679,7 @@ class TestDuplicateEvents:
 
     async def _test_duplicate(self):
         prefs = MemoryPreferencesStore()
-        prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+        prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
         ev = MemoryEventStore()
         de = MemoryDeliveryStore()
         disp = NotificationDispatcher(prefs, de, ev)
@@ -763,7 +754,7 @@ class TestConcurrency:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -826,7 +817,7 @@ class TestOlderCommitPrecedence:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -837,7 +828,7 @@ class TestOlderCommitPrecedence:
                 environment="env",
                 pull_request="20",
                 commit_sha="n" * 40,  # newer commit
-                workflow_run_id="run-newer",
+                workflow_run_id="200",
                 workflow_run_attempt=1,
                 rule_id="checkout-db-pool-budget",
                 rule_version=2,
@@ -873,7 +864,7 @@ class TestOlderCommitPrecedence:
                 environment="env",
                 pull_request="20",  # same PR
                 commit_sha="o" * 40,  # older commit
-                workflow_run_id="run-older",
+                workflow_run_id="100",
                 workflow_run_attempt=1,
                 rule_id="checkout-db-pool-budget",
                 rule_version=2,
@@ -1077,7 +1068,7 @@ class TestRetryExhaustion:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -1139,7 +1130,7 @@ class TestRetryExhaustion:
             mock_settings.NOTIFICATION_MAX_RETRIES = 3
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -1205,7 +1196,7 @@ class TestRetryExhaustion:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)
@@ -1267,7 +1258,7 @@ class TestRateLimits:
             mock_settings.NOTIFICATION_MAX_RETRIES = 5
 
             prefs = MemoryPreferencesStore()
-            prefs.save(NotificationPreferences(enabled=True, slack_channel="guardrail"))
+            prefs.save(NotificationPreferences(enabled=True, service="svc", environment="env", slack_channel="guardrail"))
             ev = MemoryEventStore()
             de = MemoryDeliveryStore()
             disp = NotificationDispatcher(prefs, de, ev)

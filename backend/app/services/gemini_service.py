@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-from ..config import settings
+from ..config import DEFAULT_GEMINI_MODEL, settings
 from ..models.event import GeminiExtraction, EventType
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ class GeminiService:
             self.vision_model = None
             logger.info("LLM traffic routed through Lobster Trap (%s)", self._lt_base)
         else:
-            genai.configure(api_key=settings.GEMINI_API_KEY)
+            genai.configure(api_key=settings.GEMINI_API_KEY, transport="rest")
             self.text_model = self._init_model(settings.GEMINI_MODEL)
             self.vision_model = self._init_model(settings.GEMINI_VISION_MODEL)
 
@@ -44,7 +44,7 @@ class GeminiService:
         try:
             return genai.GenerativeModel(model_name)
         except Exception:
-            return genai.GenerativeModel("gemini-2.5-flash")
+            return genai.GenerativeModel(DEFAULT_GEMINI_MODEL)
 
     def _log_lobstertrap_metadata(self, lt: Optional[Dict[str, Any]]) -> None:
         if not lt:
@@ -110,7 +110,10 @@ class GeminiService:
                 settings.GEMINI_MODEL,
                 declared_intent,
             )
-        response = await asyncio.to_thread(self.text_model.generate_content, prompt)
+        response = await asyncio.to_thread(
+            self.text_model.generate_content, prompt,
+            request_options={"timeout": 30, "retry": None},
+        )
         return (response.text or "").strip()
 
     async def extract_events_from_text(self, text: str, source: str = "slack") -> List[GeminiExtraction]:

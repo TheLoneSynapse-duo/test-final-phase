@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -31,6 +32,7 @@ from ..guardrails.notifications import (
 from ..guardrails.notification_storage import (
     _build_supabase_stores,
     SupabaseNotificationPRRevisionStore,
+    NotificationStorageError,
 )
 from ..guardrails.rules import (
     RuleError,
@@ -50,7 +52,18 @@ import hmac
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/guardrails", tags=["guardrails"])
+class GuardrailRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        async def storage_errors(request):
+            try:
+                return await handler(request)
+            except NotificationStorageError as exc:
+                raise HTTPException(status_code=503, detail="Notification storage unavailable. Apply migrations 005 and 008 and check database access.") from exc
+        return storage_errors
+
+
+router = APIRouter(prefix="/api/guardrails", tags=["guardrails"], route_class=GuardrailRoute)
 
 FIXTURE_PATH = projects_root() / ".dejavu" / "fixtures" / "incident-checkout-pool-2026-03.json"
 
@@ -713,38 +726,6 @@ async def ingest_notification_event(
     if not _constant_time_compare(header_secret, settings.NOTIFICATION_SECRET):
         raise HTTPException(status_code=401, detail="Missing or invalid notification secret.")
 
-    if not settings.SLACK_BOT_TOKEN:
-        _notification_event_store.save(
-            CheckEvent(
-                id="",
-                event_id="",
-                service=payload.service,
-                environment=payload.environment,
-                pull_request=payload.pull_request,
-                commit_sha=payload.commit_sha,
-                workflow_run_id=payload.workflow_run_id,
-                workflow_run_attempt=payload.workflow_run_attempt,
-                rule_id=payload.rule_id,
-                rule_version=payload.rule_version,
-                check_state=payload.check_state,
-                conclusion=payload.conclusion,
-                summary=payload.summary,
-                offending_file=payload.offending_file,
-                offending_line=payload.offending_line,
-                offending_text=payload.offending_text,
-                calculation=payload.calculation,
-                suggested_math=payload.suggested_math,
-                suggested_setting=payload.suggested_setting,
-                allocation=payload.allocation,
-                peak_pods=payload.peak_pods,
-                incident_id=payload.incident_id,
-                evidence_quote=payload.evidence_quote,
-                local_command=payload.local_command,
-                timestamp="",
-            )
-        )
-        return {"accepted": True, "status": "queued", "note": "SLACK_BOT_TOKEN not configured; delivery will be unavailable."}
-
     dispatcher = _notification_dispatcher()
     delivery = await dispatcher.store_event(
         service=payload.service,
@@ -770,19 +751,6 @@ async def ingest_notification_event(
         evidence_quote=payload.evidence_quote,
         local_command=payload.local_command,
     )
-
-    # Update PR revision tracker when delivery is sent
-    if delivery.state == DeliveryState.SENT and _notification_pr_revision_store is not None:
-        if payload.pull_request:
-            await _notification_pr_revision_store.record(
-                payload.service,
-                payload.environment,
-                payload.pull_request,
-                payload.commit_sha,
-                payload.rule_id,
-                payload.rule_version,
-                delivery.state,
-            )
 
     return {
         "accepted": True,

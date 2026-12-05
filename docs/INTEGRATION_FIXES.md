@@ -6,8 +6,9 @@ the complete record, and a copied experience link opens the same record on reloa
 
 ## Database setup
 
-Run migrations 001–007 in order for a fresh database. Existing installations that
-already ran 006 must still apply `backend/migrations/007_experience_practice.sql`.
+Run migrations 001–008 in order for a fresh database. Existing installations that
+already ran 006 must still apply `backend/migrations/007_experience_practice.sql` and
+`backend/migrations/008_notification_claims.sql`.
 The API checks the schema; it does not attempt to create SQL tables through the
 Supabase data API. Configure the backend service key or a database key with the
 required table permissions in `.env`.
@@ -73,3 +74,29 @@ Browser smoke test with the backend and frontend running:
 
 Live Gemini, Slack and Supabase behavior still requires configured integrations.
 API keys and `.env` are intentionally excluded from this change.
+
+## Notification durability
+
+Delivery IDs are stable UUIDs, matching the database column. The configured
+notification database is authoritative on reads and writes; a failed save returns
+503 and never reports a temporary cache as durable. Replayed events reuse their
+existing delivery after restart. Pending and retrying deliveries are claimed with
+a 60-second database lease, so another worker cannot send the same record while
+that lease is active. Expired leases allow recovery after a worker crash.
+
+The background worker shares the HTTP route stores, and disabled preferences
+prevent sends. Newer workflow runs are not suppressed merely because an older
+commit already sent an alert. Ordering uses numeric GitHub run IDs when available;
+ambiguous IDs are not treated as proof of commit order. Slack and database writes
+cannot form one transaction, so this is at-least-once delivery, not an exactly-once
+guarantee during failures between sending and recording the outcome.
+
+The generation default is `gemini-3.5-flash-lite`, documented at
+https://ai.google.dev/gemini-api/docs/models . An explicit `GEMINI_MODEL` value still
+overrides it. Model metadata access alone does not prove generation or quota works.
+
+Google SDK calls use verified HTTPS REST transport and bounded request timeouts.
+Embedding requests run off the event loop so a slow provider does not freeze
+other requests. TLS verification remains enabled. Notification reporting is
+non-blocking in CI: reporting failure cannot turn a passing capacity check into a
+failed guardrail check.

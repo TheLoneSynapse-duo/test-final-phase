@@ -156,6 +156,7 @@ cd dejavu-ops
    | 5 | `backend/migrations/005_notifications.sql` |
    | 6 | `backend/migrations/006_experiences.sql` |
    | 7 | `backend/migrations/007_experience_practice.sql` |
+   | 8 | `backend/migrations/008_notification_claims.sql` |
 
    Skipping or reordering migrations will cause schema errors at runtime.
 

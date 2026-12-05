@@ -73,6 +73,7 @@ jobs:
       # works while preserving the failing job conclusion.
       - name: Post check events to notification service
         if: always()
+        continue-on-error: true
         env:
           NOTIFICATION_SECRET: ${{ secrets.NOTIFICATION_SECRET }}
           APP_URL: ${{ vars.APP_URL }}
