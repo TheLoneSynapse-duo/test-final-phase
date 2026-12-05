@@ -1,156 +1,110 @@
-# DejaVu Ops — evaluator & AI-judge guide
+# DejaVu Ops — judging and demo guide
 
 **Team:** APEX SYNAPSE · **Event:** HackWithHyderabad 4.0
 
-This file is written for **human judges**, **automated grading pipelines**, and **LLM-based reviewers** that score repositories without running a live demo. It states claims precisely, points to evidence in the tree, and separates **verified by design** from **requires your API keys**.
+Use this guide to reproduce the submission's behavior and inspect its evidence. The bundled incidents/lessons are labelled demo material. Test results below describe a specific verified implementation, not a guarantee of production readiness or a predicted hackathon score.
 
----
+## Pitch
 
-## Elevator pitch (3 sentences)
+DejaVu Ops turns incident experience into practical developer checks. A reviewed lesson can surface with its original evidence when an engineer proposes a related incident action; a supported database-pool lesson can also become a separately reviewed, versioned rule that checks a Kubernetes deployment before merge. The demo makes the result inspectable: source incident, capacity arithmetic, offending configuration, suggested correction and the same check passing after the correction.
 
-**DejaVu Ops** is an incident copilot that ingests **Slack** and **local screen context**, runs a **local privacy pipeline** (OCR + Presidio-style redaction before multimodal send), reasons with **Google Gemini**, stores structured memory in **Supabase (pgvector)**, and surfaces **proactive warnings**, **cascade predictions**, and **post-mortems** through a **React** UI with **WebSockets**. An optional **Policy & DPI Security Proxy** routes chat/vision through **policy inspection** when `LOBSTER_TRAP_BASE_URL` is set, while embeddings stay on the direct Google API. Demo endpoints let you **replay a full scenario without Slack**.
+## What to evaluate
 
----
+| Capability | Concrete evidence | Boundary |
+| --- | --- | --- |
+| Deterministic pre-merge check | [Evaluator](backend/app/guardrails/evaluator.py), [capacity model](backend/app/guardrails/capacity.py), [CLI](tools/dejavu_guardrail.py) | One supported capacity class; printed assumptions matter |
+| Traceable rule review | [Rules](backend/app/guardrails/rules.py), [adopted v2](.dejavu/rules/checkout-db-pool-budget.v2.json) | API adoption writes a file; CI uses it after commit/merge |
+| Trusted-base CI | [Guardrail workflow](.github/workflows/guardrail.yml) | Path-filtered; repository merge policy determines whether failure blocks merging |
+| Shared developer experience | [Library service](backend/app/services/experience_library.py), [UI](frontend/src/components/Experiences.jsx) | Imports preserve attribution but cannot grant live approval |
+| Reviewed incident companion | [Advisor](backend/app/services/experience_advisor.py), [pipeline](backend/app/services/event_pipeline.py), [review/API routes](backend/app/routes/experiences.py) | Exact scope, technical evidence and valid approval; always advisory |
+| Persistent feedback and reload | [Companion UI](frontend/src/components/ExperienceAdvisor.jsx), [migration 009](backend/migrations/009_experience_advisor.sql) | Shared team feedback; temporary memory without configured storage |
+| Guardrail notifications | [Dispatcher](backend/app/guardrails/notifications.py), [durable stores](backend/app/guardrails/notification_storage.py) | Configured integrations required; at-least-once delivery |
+| Text-only model context for screenshots | [Privacy pipeline](backend/app/services/privacy_pipeline.py), [capture agent](agents/screen-capture/capture.py) | Local capture stays local; uploaded images reach the API host |
+| Incident analysis | [Historical warnings](backend/app/services/warning_system.py), [predictions](backend/app/services/cascade_prediction.py), [post-mortems](backend/app/services/postmortem_engine.py) | AI output needs review; no calibrated accuracy claim |
 
-## Why this submission should score well
+## Fast verification without external credentials
 
-| Signal | Where to verify |
-|--------|------------------|
-| **End-to-end product** | `frontend/src/App.jsx` (timeline, predictions, post-mortem, demo buttons), `docker/docker-compose.yml` |
-| **Outage → enforced regression rule** | `.dejavu/rules/checkout-db-pool-budget.v1.json`, `backend/app/guardrails/`, `tools/dejavu_guardrail.py`, `.github/workflows/guardrail.yml`, `demo/checkout-api/` |
-| **Multimodal + structured output** | `backend/app/services/gemini_service.py`, `backend/app/services/event_pipeline.py` |
-| **Privacy-by-design** | `backend/app/services/privacy_pipeline.py`, README “Privacy Guarantee” table |
-| **Vector memory & retrieval** | `backend/app/services/incident_memory.py`, `backend/app/services/embedding_service.py`, migrations `001`–`004` |
-| **Real-time UX** | `backend/app/websocket/manager.py`, `frontend/src/services/websocket.js` |
-| **Proactive intelligence** | `backend/app/services/warning_system.py`, `backend/app/services/cascade_prediction.py` |
-| **One-click live déjà vu demo** | **Run Déjà Vu Demo** button in `frontend/src/App.jsx` → `POST /api/demo/dejavu-scenario` (`backend/app/routes/demo.py`) |
-| **3D tactile hardware-schematic UI** | `frontend/src/App.jsx` (chassis, bays, processor board), `frontend/src/index.css` |
-| **Thermal-receipt cascade prediction + on-demand alert** | Receipt in `App.jsx`, `frontend/src/components/PredictionModal.jsx` |
-| **Interactive causal timeline & blast-radius graph** | `frontend/src/components/CausalGraph.jsx` |
-| **Reproducible demo without Slack** | `POST /api/demo/seed`, `POST /api/demo/replay` in `backend/app/routes/demo.py` |
-| **Governance / trust layer (optional Policy & DPI Security Proxy)** | README “Policy & DPI Security Proxy”, `LOBSTER_TRAP_BASE_URL` in `backend/app/config.py`, usage in `gemini_service.py` |
-| **Ops-friendly API** | `http://localhost:8000/docs` (OpenAPI), `GET /health` includes **non-secret** config flags |
-
----
-
-## 90-second verification path (with keys)
-
-Assumes Supabase migrations **001 → 002 → 003 → 004** applied and `backend/.env` filled (`README.md`).
-
-1. **Backend:** `cd backend && uvicorn app.main:app --reload --port 8000`
-2. **Health:** `curl -s http://127.0.0.1:8000/health | jq` — expect `"status":"healthy"` and boolean `config` flags (no secrets).
-3. **Demo data:** `curl -s -X POST http://127.0.0.1:8000/api/demo/seed | jq` — expect `incident_id` and `events_count`.
-4. **Live déjà vu demo:** `curl -s -X POST http://127.0.0.1:8000/api/demo/dejavu-scenario | jq` — expect `incident_id`, `historical_incident_id`, `stage_count: 3`; watch the events arrive over the socket.
-5. **OpenAPI:** open `http://127.0.0.1:8000/docs` — confirm tag descriptions and route list.
-6. **Frontend:** `cd frontend && npm run dev` → `http://localhost:3000` — press **Run Déjà Vu Demo**, watch the machine fill in, then tap the thermal receipt to open `Cascade Alert` (`×`/`Escape` closes it).
-
-**Docker (all-in-one):** from repo root, `cd docker && docker compose up --build` (see `README.md`).
-
----
-
-## Copy-paste checks (CI / LLM grader friendly)
-
-Replace the base URL if you use Docker or a remote host.
+From the repository root, using Python 3.11+:
 
 ```bash
-# 1) Liveness
-curl -sf "http://127.0.0.1:8000/health" | grep -q healthy && echo "OK health"
-
-# 2) Seed deterministic narrative (uses Gemini + DB — requires valid .env)
-curl -sf -X POST "http://127.0.0.1:8000/api/demo/seed" | grep -q incident_id && echo "OK demo seed"
-
-# 3) One-click live déjà vu demo (creates 2 incidents, streams 3 events — requires valid .env)
-curl -sf -X POST "http://127.0.0.1:8000/api/demo/dejavu-scenario" | grep -q incident_id && echo "OK dejavu scenario"
-
-# 4) OpenAPI schema exists (no side effects)
-curl -sf "http://127.0.0.1:8000/openapi.json" | grep -q openapi && echo "OK openapi"
-```
-
----
-
-## Code map (concern → primary location)
-
-| Concern | Path |
-|---------|------|
-| HTTP API surface | `backend/app/main.py`, `backend/app/routes/*.py` |
-| Ingestion orchestration | `backend/app/services/event_pipeline.py` |
-| LLM calls (chat, vision, extraction) | `backend/app/services/gemini_service.py` |
-| Screen + OCR + redaction | `backend/app/services/privacy_pipeline.py`, `agents/screen-capture/capture.py` |
-| Slack sidecar | `agents/slack-listener/listen.py`, `backend/app/services/slack_listener.py` |
-| Persistence / RAG-style memory | `backend/app/services/incident_memory.py` |
-| Warnings | `backend/app/services/warning_system.py` |
-| Cascade predictions | `backend/app/services/cascade_prediction.py`, `backend/app/routes/predictions.py` |
-| Schema | `backend/migrations/*.sql` |
-| SPA | `frontend/src/App.jsx`, `frontend/src/components/*` |
-| Thermal receipt + cascade alert | `frontend/src/components/PredictionModal.jsx`, receipt markup in `App.jsx` |
-| Live-draft post-mortems | `PostMortemEngine.annotate` / `refresh_after_resolution`, resolve hooks in `routes/incidents.py` |
-| Causal timeline / blast radius | `frontend/src/components/CausalGraph.jsx` |
-| One-click live demo | `backend/app/routes/demo.py` (`POST /api/demo/dejavu-scenario`), `EventPipeline.process_event` |
-
----
-
-## Deploy guardrail — verify in 60 seconds
-
-One failure class is enforced end to end: **database pool demand exceeding a service's verified allocation during a Kubernetes rollout.** The app has three destinations — **Deploy check** (opens first), **Incidents** (the war room) and **Rules** (adopted rules, drafts, version history).
-
-```bash
-# CI path: only the manifests the adopted rule declares
+python -m pip install -r backend/requirements/test.txt
 python tools/dejavu_guardrail.py check --rules .dejavu/rules \
   --rule checkout-db-pool-budget --head .
-# exit 0, PASS deploy/prod/checkout-api/deployment.yaml 17 × 9 = 153 <= 160
-
-# demonstration fixtures (unsafe must FAIL, corrected must PASS)
 python tools/dejavu_guardrail.py demo --rules .dejavu/rules
-# failing case: exit 1, flags DB_POOL_SIZE on line 28, suggests "9" (17 × 9 = 153)
-# corrected case: exit 0, PASS 17 × 9 = 153 <= 160, allocation unchanged
+python -m pytest backend/tests -q
 ```
 
-| Claim | Evidence |
+Expected arithmetic:
+
+| Input | Calculation | Result |
+| --- | --- | --- |
+| Checked-in deployment | `(13 + 4) × 9 = 153 <= 160` | PASS, seven connections spare |
+| Unsafe demo fixture | `(13 + 4) × 15 = 255 > 160` | FAIL, 95 over allocation |
+| Corrected demo fixture | `(13 + 4) × 9 = 153 <= 160` | PASS; allocation unchanged |
+
+The `check` command returns 0 for PASS, 1 for FAIL and 2 for review-required/unusable input. The `demo` command presents both fixture outcomes in one run; inspect its printed case results.
+
+## Live demo prerequisites
+
+Follow [README setup](README.md#quick-start): install dependencies, apply migrations **001–009**, configure the backend and run the API/frontend. Use the full checkout for root-level rules and fixtures. Live incident storage needs Supabase; model-backed behavior needs provider access. Lesson approval also needs backend `SUPABASE_SERVICE_KEY` and `EXPERIENCE_REVIEW_SECRET`.
+
+The four navigation destinations are **Deploy check**, **Incidents**, **Rules** and **Experiences**. `/health` confirms process liveness/configuration presence; a green health response alone proves neither migration completion nor valid credentials.
+
+## Demo sequence
+
+| Step | Action | Evidence to show |
+| --- | --- | --- |
+| 1 | Open Deploy check and select **Unsafe rollout** | Latest checked-in rule v2, source incident, 160 reserved connections and `255 > 160` |
+| 2 | Preview the suggested fix | Pool changes from 15 to 9; the same evaluator produces `153 <= 160` |
+| 3 | Choose **Missing evidence** | Review required for the unresolved `valueFrom` pool; no invented value |
+| 4 | Open Experiences and the database-pool lesson | Full evidence, recorded resolution, lessons, attribution and demo source label |
+| 5 | Approve it in **Use in live incidents** | Explicit reviewer label, `checkout-api`/`prod`, workspace key; source verification remains a separate concept |
+| 6 | Open/create an active incident and save the companion scope | Same service/environment, optional `postgresql` tag, new-action checking enabled |
+| 7 | Submit a related deployment/pool action | Advice with matched terms/mode, source evidence, resolution and prevention checks |
+| 8 | Mark it Irrelevant, reload, and submit the same action again | Feedback/history retained and no repeated advisory for that lesson revision |
+| 9 | Create a rule draft from the lesson | Pending draft with no fabricated allocation; review requires a positive reservation, its source and a reviewer |
+
+A useful synthetic action is: `Deploying checkout-api: increase PostgreSQL database connection pool size during rollout to clear connection exhaustion.` Classification and provider access affect a live run; the browser suite tests the same pipeline with a deterministic action/provider boundary.
+
+Do not use a real secret as a privacy-demo payload. Do not enter real review keys on a projected screen; prepare the approval before presenting, or use a separate disposable demo key in an isolated environment.
+
+## Incident replay and post-mortems
+
+In **Incidents**, **Run Déjà Vu Demo** calls `POST /api/demo/dejavu-scenario`. It creates a synthetic historical failure and a live incident, then streams three known event types through the ordinary event pipeline. Embeddings can fall back to lexical retrieval, and forecasts depend on provider output; the button does not guarantee a particular warning or forecast.
+
+This scenario exercises historical incident memory. It does **not** automatically approve Experience Library lessons or configure the new incident's companion scope. Set those explicitly to demonstrate reviewed advice.
+
+A post-mortem generated during an active incident is a draft. Resolution schedules regeneration; a failed refresh leaves the earlier report available for manual retry. The causal graph and receipt show the selected incident's data, not measured proof of causation.
+
+## Verified baseline
+
+On 5 December 2026, the implementation merged in [PR #6](https://github.com/TheLoneSynapse-duo/test-final-phase/pull/6) passed:
+
+- **295 offline backend tests**.
+- **Two Playwright browser workflows**: library import/export/copied links/rule adoption, and approval → live advice → feedback → reload.
+- **Production frontend build**.
+- **Local adopted-rule capacity check**, 153/160 connections.
+
+[Hosted code checks](https://github.com/TheLoneSynapse-duo/test-final-phase/actions/runs/47498096328) confirm the backend/browser/build baseline. A [successful hosted guardrail run](https://github.com/TheLoneSynapse-duo/test-final-phase/actions/runs/47495436565) provides separate workflow evidence. Guardrail Actions use path filters, so documentation-only changes do not normally trigger that workflow.
+
+The automated suite blocks/replaces external integrations and uses synthetic fixtures. It does not certify real Slack delivery, OCR extraction quality, the target database's migrations or another account's model quotas. See [integration verification](docs/INTEGRATION_FIXES.md) for commands and failure cases.
+
+## Questions the team must answer honestly
+
+| Judge question | Current answer |
 | --- | --- |
-| Structured Kubernetes input, not regex over a diff | `backend/app/guardrails/manifest.py` (env entries, `maxSurge`, replicas, namespace/deployment/container, duplicate-key rejection) |
-| Honest capacity model | `backend/app/guardrails/capacity.py` (integer and percentage surge with Kubernetes rounding, default 25%, `Recreate`, explicit assumptions) |
-| Rules are versioned, traceable and reviewed | `.dejavu/rules/*.json`, `backend/app/guardrails/rules.py`; a draft or unreviewed rule can never produce PASS/FAIL |
-| No implicit default budget | `POST /api/guardrails/evaluate` requires `rule_id`; a missing rule returns NEEDS_REVIEW |
-| The right files are checked | the adopted rule declares its `manifests`; the CLI and workflow check exactly those paths, and a deleted/renamed/duplicated/unreadable manifest fails as **REVIEW REQUIRED** instead of producing a PASS from a neighbouring file |
-| Real pull-request enforcement | `.github/workflows/guardrail.yml` runs the base branch's checker and rules with `contents: read` and annotates file/line; if the base checker predates rule-declared manifests it fails with the one-line bootstrap instruction instead of a misleading verdict |
-| No false PASS from ambiguity | `backend/app/guardrails/evaluator.py` rejects duplicate target identities (in one file or across declared files), a missing namespace, a non-matching container, and an HPA that owns the target's replica count |
-| Screen context is text-only outbound | `backend/app/services/privacy_pipeline.py` OCRs and redacts in-process; `POST /api/events/image` and `EventPipeline.process_image_event` classify the redacted text, and the Gemini service no longer has an image entry point |
-| Failure is actionable | verdict carries the arithmetic, offending line, incident quote, a fitting pool size and a copyable local command |
-| Stale UI results are impossible | the verdict is bound to the evaluated input hash and rule version; edits flip it to **CHECK REQUIRED** and late responses are discarded |
-| Six explicit check states | `frontend/src/components/GuardrailCheck.jsx` (`CHECK_STATES`): required, checking, passed, blocked, review, unavailable — each with icon and plain-language explanation |
-| The fix is checkable, not advisory | **Preview suggested fix** edits the offending line and re-runs the same evaluator; the 160-connection allocation stays fixed and the suggestion is labelled by the constraint it satisfies |
-| Review survives a refresh | drafts are written to `.dejavu/drafts/`, listed by `GET /api/guardrails/rules`, and reloaded into Deploy check for adoption; identical drafts are reused instead of bumping a version |
-| GitHub status is honest | `GET /api/guardrails/integration` reports remote, HEAD, workflow presence and check-runs only when a token exists; otherwise `not connected` with the reason |
-| Verified in a browser | flows in `docs/GUARDRAIL.md` § "UI verification performed"; screenshots in `docs/screenshots/` |
+| Does this prevent every repeat incident? | No. It retrieves reviewed lessons and enforces one explicit capacity model. |
+| Can imported advice immediately block code? | No. Live approval and executable rule adoption are distinct review paths. |
+| Is the capacity result a general Kubernetes safety proof? | No. It excludes old-revision connection overlap, extra worker/container pools, overflow and external poolers. Matching HPAs require review. |
+| Does a reviewer label prove identity? | No. A shared workspace key authorizes lesson review; the label is attribution. |
+| Is Slack delivery guaranteed? | No. CI notifications have retries/leases; incident lesson summaries are best-effort. |
+| Does all sensitive data stay on the developer's machine? | No. Local capture is text-only outbound, but image uploads reach the API host and manual/Slack text can reach model/storage. Redaction has detection limits. |
+| Are saved rules automatically deployed to CI? | No. Adopted local files must be committed and merged into the base branch. |
+| Has production impact been measured? | No measured outage reduction, MTTR improvement or prediction accuracy is claimed. |
 
-Setup, branch-protection steps and the two-minute demo: **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**. The bundled incident is labelled a demonstration fixture in both the API response and the UI.
+## Further evidence
 
-## Rubric mapping (typical hackathon / AI judge)
-
-- **Innovation:** Multimodal on-call context + local redaction + structured timeline + predictive cascade layer is a coherent story, not a thin wrapper.
-- **Technical depth:** Clear separation of pipeline, memory, warnings, predictions, and transport; optional DPI proxy shows security awareness.
-- **Completeness:** UI + API + agents + Docker + migrations + judge docs.
-- **Impact:** Targets real on-call pain (fragmented context, late detection, post-mortem drag).
-- **Honesty:** 75 backend tests cover the guardrail math, declared-manifest selection, ambiguity/HPA review paths, draft reuse, embeddings, the real redactor against synthetic credentials, and the text-only screen path; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
-
----
-
-## Limitations (explicit scope)
-
-- **Guardrail scope is one failure class** (Deployment pool demand). HPA, pgbouncer, sidecars and Helm rendering return REVIEW REQUIRED rather than being modelled.
-- **The GitHub check has not been observed on a hosted run** from this machine; the workflow is committed and the CLI it invokes is verified locally.
-- **Slack and screen agents** are separate processes; they are not started by default inside the FastAPI process (by design: local capture stays out of band).
-- **Third-party availability** affects demos (Gemini quotas, Supabase latency).
-
----
-
-## Privacy & safety (for responsible-AI rubrics)
-
-- README documents what leaves the machine vs stays local.
-- Redaction pipeline is implemented server-side/local agent-side before optional multimodal upload; judges can audit `privacy_pipeline.py`.
-
----
-
-## License
-
-[MIT](LICENSE) © 2026 APEX SYNAPSE
+- [Architecture and trust boundaries](docs/ARCHITECTURE.md)
+- [Guardrail model, CLI and review cases](docs/GUARDRAIL.md)
+- [Library/companion integration and verification](docs/INTEGRATION_FIXES.md)
+- [License](LICENSE)

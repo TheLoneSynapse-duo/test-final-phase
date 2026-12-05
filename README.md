@@ -1,366 +1,229 @@
 # DejaVu Ops
 
-> **An AI war-room teammate that remembers past outages so your team never repeats the same mistake twice.**
+**Turn incident experience into reviewed advice and reproducible pre-merge checks.**
 
 Built by **APEX SYNAPSE** for **HackWithHyderabad 4.0**.
 
-DejaVu Ops ingests signals from Slack and the engineer's screen, redacts sensitive data locally before anything leaves the machine, reasons over them with Gemini, and maintains a structured incident timeline that powers real-time warnings, cascade predictions, and an auto-generated post-mortem.
+DejaVu Ops combines an incident workspace, a shared Experience Library and a deterministic deployment guardrail. Developers retrieve evidence from previous failures during an incident, approve a lesson for their service, and adopt a supported capacity rule that checks proposed Kubernetes deployments before merge.
 
-## Highlights
+The guardrail enforces **one failure class: database connection-pool demand exceeding a service's verified allocation during a rollout**. Retrieved lessons and AI forecasts are advisory; they do not automatically become blocking rules.
 
-- **3D tactile hardware-schematic UI** — the war room is a physical machine: sensor bays, a processor board, PCB traces and a recessed signal scope (`frontend/src/App.jsx`, `frontend/src/index.css`).
-- **Thermal-receipt cascade prediction** — the engine prints its forecast on a tappable thermal receipt; tapping it opens the dark `Cascade Alert` inspection modal on demand, never on page load.
-- **Interactive causal timeline & blast-radius graph** — `frontend/src/components/CausalGraph.jsx` maps upstream signals → predicted failure → blast radius next to the live event timeline.
-- **Cross-incident memory** — Gemini embeddings in Supabase `pgvector` let a live action be matched against what happened last time (`backend/app/services/incident_memory.py`, `warning_system.py`).
-- **Local OCR + Presidio privacy pipeline** — screen text is OCR'd and redacted locally before anything reaches the model (`backend/app/services/privacy_pipeline.py`).
-- **One-click live déjà vu demo** — `POST /api/demo/dejavu-scenario` seeds a failed historical action, then streams a live incident through the real pipeline so warning, prediction and receipt fire on stage.
-- **Deploy guardrail (opening view)** — three destinations (**Deploy check**, **Incidents**, **Rules**): a verified outage becomes a reviewed, versioned capacity rule, and a pull request that exceeds the service's reserved database connections fails with the exact arithmetic, file, line, source incident and a budget-compatible fix you can preview against the same evaluator. See **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)** and the [desktop](docs/screenshots/deploy-check-desktop.png) / [laptop](docs/screenshots/deploy-check-laptop.png) / [mobile](docs/screenshots/deploy-check-mobile.png) screenshots.
+## What is implemented
 
-> **For hackathon judges, automated reviewers, and LLM graders:** start with **[`JUDGING.md`](JUDGING.md)** (scoring hooks, copy-paste checks, code map). For a structural walkthrough, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**. With the backend running, **`/docs`** (Swagger) and **`/redoc`** are the live API reference; **`GET /health`** returns non-secret integration flags for quick verification.
+| Area | Current behavior |
+| --- | --- |
+| Deploy check | Structured YAML evaluation, arithmetic, offending line, source incident and a suggested pool size previewed with the same evaluator |
+| Rules | Evidence-backed drafts, explicit allocation/reviewer input, adoption and version history; CI trusts rules committed to the base branch |
+| Incidents | Structured events, historical-action warnings, AI-assisted cascade predictions, causal graph and draft/final post-mortems |
+| Experiences | Role/category filters, full lessons, attribution, JSON import/export, duplicate detection, copied links and pending rule drafts |
+| Incident companion | Workspace-approved lessons matched to new actions using scope and technical evidence, with shared Useful/Irrelevant feedback |
+| Notifications | Guardrail check notifications with database persistence, retries, deduplication and expiring delivery claims |
+| Screen context | Local capture performs OCR/redaction and sends text; uploaded images are processed on the API host before model use |
 
-## Deploy guardrail
+The header has **four destinations: Deploy check, Incidents, Rules and Experiences**. Deploy check opens by default; a copied experience link opens its lesson directly.
 
-The default view turns incident evidence into enforcement for one failure class:
-**database pool demand exceeding a service's verified connection allocation during a Kubernetes rollout.**
+## Documentation
 
-```
-planned pods = replicas + rollout surge (integer, or ceil(replicas × maxSurge%), default 25%)
-demand       = planned pods × container DB_POOL_SIZE
-verdict      = PASS when demand ≤ the allocation reserved for this service
-```
+| Guide | Purpose |
+| --- | --- |
+| [JUDGING.md](JUDGING.md) | Pitch, reproducible demo, code evidence and judging limits |
+| [Architecture](docs/ARCHITECTURE.md) | Runtime boundaries, storage, matching and real-time behavior |
+| [Deploy guardrail](docs/GUARDRAIL.md) | Capacity model, rule format, CLI, CI and adoption workflow |
+| [Integration and verification](docs/INTEGRATION_FIXES.md) | Library/companion setup, API contracts, tests and troubleshooting |
 
-The proposed revision is read as structured Kubernetes YAML (env entries, `maxSurge`, replicas, namespace/deployment/container), never as free text. Anything the checker cannot establish — a missing allocation, a draft or unreviewed rule, a `valueFrom` pool size, duplicate keys, an unrendered Helm template, the wrong service — becomes **REVIEW REQUIRED**, never an invented number.
+With the API running, [Swagger](http://localhost:8000/docs), [ReDoc](http://localhost:8000/redoc) and [OpenAPI JSON](http://localhost:8000/openapi.json) describe the routes. `/health` reports liveness and whether selected settings are present; it does **not** validate credentials, migrations or provider access.
 
-- Rules live in `.dejavu/rules/<rule-id>.v<version>.json` (incident id, evidence quote, target, allocation, assumptions, `manifests`, review metadata) and are the only authority for CI.
-- CI checks **exactly** the files the adopted rule lists in `manifests`, never a directory scan. A declared manifest that is missing, deleted, renamed or unreadable is **REVIEW REQUIRED** with a failing exit code, as is a set of documents that defines the target twice, omits the namespace, names a different container, or includes a `HorizontalPodAutoscaler` that owns the replica count (the fixed-replica formula no longer describes that rollout).
-- `tools/dejavu_guardrail.py` runs the same evaluator locally; `.github/workflows/guardrail.yml` runs it on pull requests using the checker and rules from the **base branch**, with `contents: read` permissions, and annotates the offending file/line.
-- The UI drafts a rule from recorded incident evidence, records the review, re-runs the check under the adopted version, and marks any result **CHECK REQUIRED** as soon as the configuration or rule changes (older in-flight responses are discarded). Drafts persist in `.dejavu/drafts/` across a refresh, so a review started in one sitting can be adopted in the next.
-- Six explicit check states — **Check required**, **Checking**, **Passed**, **Blocked**, **Review required**, **Check unavailable** — are shown with an icon and plain-language explanation; the GitHub status line reports the real remote/workflow/check-run state and says `not connected` when no token is configured.
+## Quick start
 
-Check the deployment the rule declares, then run the demonstration fixtures:
+Use Python 3.11+ and Node.js 20 locally. CI uses Python 3.12 and Node.js 20. The full incident API requires Supabase and a usable Gemini configuration. Slack and local capture are optional integrations.
 
 ```bash
-# the normal path: the rule's own manifests (this is what CI runs)
-python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget --head .
-# PASS deploy/prod/checkout-api/deployment.yaml · 17 × 9 = 153 <= 160
-
-# the bundled demonstration (unsafe must FAIL, corrected must PASS)
-python tools/dejavu_guardrail.py demo --rules .dejavu/rules
-# FAIL 17 × 15 = 255 > 160, over by 95 · DB_POOL_SIZE on line 28 · suggest "9"
+git clone https://github.com/TheLoneSynapse-duo/test-final-phase.git
+cd test-final-phase
 ```
 
-`--path <glob>` remains available to point the evaluator at a specific file for a demonstration or a test; CI never uses it.
-
-Setup, the rule schema, branch-protection steps, the two-minute demonstration and the exact verification run are in **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**.
-
-## Integrations
-
-**Google** provides the **Gemini** API used for multimodal reasoning. Optionally, a **Policy & DPI Security Proxy** can sit in front of the chat/vision endpoint and inspect every request and reply against policy; point `LOBSTER_TRAP_BASE_URL` at any OpenAI-compatible inspecting proxy you run (see below).
-
-## Architecture
-
-```
-┌─────────────────┐     ┌─────────────────┐
-│   Slack API     │     │  Screen Capture │
-└────────┬────────┘     └────────┬────────┘
-         │                       │
-         │              ┌────────▼────────┐
-         │              │ Privacy Pipeline │
-         │              │ (OCR + Presidio) │
-         │              └────────┬────────┘
-         │                       │
-         ▼                       ▼
-┌─────────────────────────────────────────┐
-│ Google Gemini + Optional Policy Proxy  │
-│  DPI on chat; embeddings direct API    │
-└────────────────┬────────────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────────────┐
-│        Incident Memory                  │
-│        (Supabase pgvector)              │
-└────────────────┬────────────────────────┘
-                 │
-        ┌────────┴────────┐
-        ▼                 ▼
-┌──────────────┐  ┌──────────────┐
-│   Warning    │  │  Post-Mortem │
-│   System     │  │   Engine     │
-└──────────────┘  └──────────────┘
-        │                 │
-        └────────┬────────┘
-                 ▼
-┌─────────────────────────────────────────┐
-│          React Frontend                 │
-│   (Timeline + Post-Mortem View)         │
-└─────────────────────────────────────────┘
-```
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Multimodal reasoning | **Google** Gemini API; optional Policy & DPI Security Proxy for chat/vision when configured |
-| PII redaction | Microsoft Presidio |
-| OCR | Tesseract / pytesseract |
-| Vector storage | Supabase pgvector |
-| Backend | FastAPI (Python) |
-| Frontend | React + Vite |
-| Slack integration | Slack Bolt SDK |
-| Real-time | WebSocket |
-| Deployment | Docker / Vultr |
-
-## Privacy Guarantee
-
-| Data | Leaves the machine? |
-|---|---|
-| Raw terminal screenshot | No |
-| OCR extracted text (pre-redaction) | No |
-| Credentials, API keys | No |
-| Customer PII | No |
-| Screenshot pixels (incl. a locally masked copy) | No — the frame is OCR'd and masked in-process, then discarded |
-| Redacted OCR text | Yes (Gemini text model only) |
-| Raw screenshot when OCR or redaction fails | No — the capture is dropped with a clear error instead of retried |
-| Slack messages | Yes (Gemini, per Slack agreements) |
-
-## Quick Start
-
-### Prerequisites
-
-- Python 3.11+
-- Node.js 18+
-- Supabase account
-- Google Gemini API key
-- Tesseract OCR
-- Slack App (optional)
-
-### 1. Clone and Setup
-
-```bash
-git clone <repo-url>
-cd dejavu-ops
-```
-
-### 2. Setup Supabase
-
-1. Create a new Supabase project (enable **pgvector** if prompted or per Supabase docs).
-2. In the Supabase SQL editor, run each migration **in order** (paste the full file contents and execute):
-
-   | Order | File |
-   |---|---|
-   | 1 | `backend/migrations/001_initial_schema.sql` |
-   | 2 | `backend/migrations/002_predictions_table.sql` |
-   | 3 | `backend/migrations/003_co_responder.sql` |
-   | 4 | `backend/migrations/004_postmortem_retrospective.sql` |
-   | 5 | `backend/migrations/005_notifications.sql` |
-   | 6 | `backend/migrations/006_experiences.sql` |
-   | 7 | `backend/migrations/007_experience_practice.sql` |
-   | 8 | `backend/migrations/008_notification_claims.sql` |
-   | 9 | `backend/migrations/009_experience_advisor.sql` |
-
-   Skipping or reordering migrations will cause schema errors at runtime.
-
-### Optional Policy & DPI Security Proxy
-
-DejaVu Ops supports an optional **Policy & DPI Security Proxy** between itself and the Google Gemini **OpenAI-compatible** endpoint, so every chat request and model reply can be inspected against policy (prompt injection, exfiltration, credentials, and more). DejaVu Ops sends a declared agent id and intent for declared-vs-detected auditing via `_lobstertrap` metadata. Any OpenAI-compatible proxy that returns that metadata works; the steps below use a local deep-packet-inspection proxy as the reference implementation.
-
-1. Install or build the proxy of your choice (see its own README).
-2. Run it with Google as the backend (paths are forwarded as-is, including `/v1beta/openai/...`):
-
-```bash
-./lobstertrap serve --listen :8080 --backend https://generativelanguage.googleapis.com
-```
-
-3. Point the backend at the OpenAI-compat prefix on the proxy (no trailing slash required):
-
-```bash
-export LOBSTER_TRAP_BASE_URL=http://127.0.0.1:8080/v1beta/openai
-```
-
-Use the same `GEMINI_API_KEY` as for direct Gemini access. Proxy dashboards, if the proxy exposes one, are usually served under a `/_lobstertrap/` style path while it runs.
-
-**Note:** Text embeddings still use `google-generativeai` directly so the `gemini-embedding-exp-03-07` model is unchanged; all **chat** and **vision** completions go through the proxy when `LOBSTER_TRAP_BASE_URL` is set.
-
-### 3. Backend Setup
+### Configure the backend
 
 ```bash
 cd backend
+python -m venv .venv
+source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -r requirements/base.txt pyyaml
 cp .env.example .env
-# Edit .env with your API keys
-
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -r requirements/base.txt
-
-# Install Tesseract OCR
-# macOS: brew install tesseract
-# Ubuntu: sudo apt install tesseract-ocr
-
-uvicorn app.main:app --reload --port 8000
+# Fill backend/.env with your configuration; never commit it.
 ```
 
-### 4. Frontend Setup
+Set `SUPABASE_URL`, `SUPABASE_KEY` and `GEMINI_API_KEY`. Set `SUPABASE_SERVICE_KEY` for backend-only advisor tables and durable server operations. To approve/revoke lessons, configure a separate random `EXPERIENCE_REVIEW_SECRET`; enter it in the lesson review form, never in frontend environment variables.
+
+### Apply the database migrations
+
+Run each complete SQL file in the Supabase SQL editor **in order**. Existing installations must apply their missing migrations.
+
+| Order | File | Purpose |
+| --- | --- | --- |
+| 001 | [001_initial_schema.sql](backend/migrations/001_initial_schema.sql) | Incident/event memory and vector search |
+| 002 | [002_predictions_table.sql](backend/migrations/002_predictions_table.sql) | Predictions |
+| 003 | [003_co_responder.sql](backend/migrations/003_co_responder.sql) | Co-responder support |
+| 004 | [004_postmortem_retrospective.sql](backend/migrations/004_postmortem_retrospective.sql) | Post-mortem lifecycle |
+| 005 | [005_notifications.sql](backend/migrations/005_notifications.sql) | Notification preferences, events and deliveries |
+| 006 | [006_experiences.sql](backend/migrations/006_experiences.sql) | Experience Library |
+| 007 | [007_experience_practice.sql](backend/migrations/007_experience_practice.sql) | Practice metadata compatibility |
+| 008 | [008_notification_claims.sql](backend/migrations/008_notification_claims.sql) | Expiring delivery claims |
+| 009 | [009_experience_advisor.sql](backend/migrations/009_experience_advisor.sql) | Approvals, incident scope and saved advice |
+
+Migration 009 denies anon/authenticated database roles access to its tables; use the service role key **on the backend only**. The data API does not create missing tables.
+
+### Start the API and frontend
+
+From `backend/`, with the virtual environment active:
 
 ```bash
-cd frontend
-npm install
-npm run dev
+python -m uvicorn app.main:app --reload --port 8000
 ```
 
-### 5. Open the App
-
-Visit `http://localhost:3000`
-
-## Live Déjà Vu Demo (one click)
-
-With the backend and UI running, press **Run Déjà Vu Demo** in the incident-selector bay.
-
-1. `POST /api/demo/dejavu-scenario` writes a resolved historical incident — *Historical Outage: Auth DB Pool Saturation* — with the failed action and its outcome plus real Gemini embeddings.
-2. It immediately creates *Live Production Alert: Checkout & Auth 504 Spike* and returns its ID, so the UI selects and subscribes before any event lands.
-3. Three stage events (observation → hypothesis → action) stream over the WebSocket ~1.5 s apart through the normal `EventPipeline`, so warnings and cascade predictions are real, not scripted.
-4. Tap the **thermal receipt** under the engine to open the `Cascade Alert` modal; close it with `×` or `Escape`. It opens only on demand, or on a brand-new live push — never on refresh.
-5. `Inspect causal graph` and `Generate post-mortem` work on active incidents and resolved incidents alike. A report generated while the incident is active is a **live draft** (badged in the post-mortem tab); resolving the incident regenerates it in the background and replaces the draft when the final report is ready.
-
-## Docker Deployment
-
-Paths in `docker/docker-compose.yml` are relative to the `docker/` folder. From the repo root:
+In a second terminal, from the repository root:
 
 ```bash
-cp backend/.env.example backend/.env
-# Edit backend/.env with your API keys
-
-cd docker
-docker compose up --build
+npm ci --prefix frontend
+npm run dev --prefix frontend
 ```
 
-The UI is at `http://localhost:3000` (nginx on port 3000). The API is at `http://localhost:8000` (including interactive docs at `http://localhost:8000/docs`).
+Open [http://localhost:3000](http://localhost:3000). Vite proxies `/api` and `/ws` to port 8000.
 
-## Easiest split deploy: Railway (API) + Vercel (UI)
+## Try the deployment guardrail
 
-1. **Railway** — Create a service from this GitHub repo. Set **Root Directory** to `backend`. Use **Dockerfile** build (`backend/railway.toml` sets this). **Do not** set a custom start command to `start.sh` (that script is local-only). Networking domain port: **8080**. The Dockerfile listens on **`PORT`** so Railway routing works.
-2. **Railway variables** — Copy values from `backend/.env.example` (Gemini, Supabase, Slack, etc.). Add **`CORS_ORIGINS`** as a JSON array including your Vercel URL, e.g. `["https://your-app.vercel.app"]` (add preview URLs if you use them).
-3. **Vercel** — New project from the same repo. **Root Directory**: `frontend`. Build: `npm run build`, output: `dist`. Add **`VITE_API_BASE_URL`** = your Railway public API origin (e.g. `https://something.up.railway.app`, no trailing slash). See `frontend/.env.example`.
-4. Smoke: open `https://…railway.app/health` and your Vercel URL; confirm the app loads and API calls succeed in the browser network tab.
-
-## Running Agents
-
-### Screen Capture Agent (Local)
-
-```bash
-pip install -r backend/requirements/screen-capture.txt
+```text
+planned pods = replicas + rollout surge
+surge        = integer maxSurge, or ceil(replicas × percentage); default 25%
+demand       = planned pods × selected container's DB_POOL_SIZE
+PASS         = demand <= verified allocation reserved for this service
 ```
 
-```bash
-# Interval mode (captures every 30s)
-CAPTURE_MODE=interval python agents/screen-capture/capture.py
+`Recreate` has no surge. The model assumes one pool per pod and does not establish a universal rollout upper bound. Old-revision connection overlap, multiple worker pools, other containers, overflow and external poolers need separate capacity analysis.
 
-# Keystroke mode (captures on terminal activity)
-CAPTURE_MODE=keystroke python agents/screen-capture/capture.py
+From the repository root, with PyYAML installed:
+
+```bash
+python tools/dejavu_guardrail.py check --rules .dejavu/rules \
+  --rule checkout-db-pool-budget --head .
+# Checked-in deployment: 17 × 9 = 153 <= 160; exit 0.
+
+python tools/dejavu_guardrail.py demo --rules .dejavu/rules
+# Demonstrates unsafe 17 × 15 = 255 > 160 and corrected 17 × 9 = 153 <= 160.
 ```
 
-### Slack Listener
+The bundled target is `prod/checkout-api`, with 160 reserved connections and rule versions v1/v2; v2 is the latest checked-in version. This is labelled demonstration evidence, not a real customer incident.
+
+CI checks exactly the adopted rule's `manifests`, using the **base branch's checker and rules**. Missing or ambiguous inputs require review and fail the CLI check. An API-adopted rule becomes CI authority only after its file is committed and merged into that base branch. See [the guardrail guide](docs/GUARDRAIL.md).
+
+## Turn a lesson into live incident advice
+
+1. Open **Experiences**, read the lesson and inspect its source/evidence. Imported and bundled demo lessons start unapproved for live matching.
+2. In **Use in live incidents**, enter a reviewer label and service/environment, then approve with the workspace key. Approval requires attribution, evidence, a resolution and lessons. It is separate from the card's source-verification badge.
+3. Open an active incident. Save the same scope and optional technology tags in **Incident companion**, with **Check new actions** enabled.
+4. Submit a related action. Matching uses recent observations plus the new action, requires technical word overlap and excludes disjoint explicit technology tags. Compatible embeddings add a semantic threshold; unavailable/incompatible embeddings use labelled keyword fallback.
+5. Inspect the recorded action, evidence, resolution and prevention checks. **Useful / Irrelevant** stores shared team feedback; **Open lesson** opens the source. Advice reloads after reconnect, and repeats for the same incident/content/scope are suppressed.
+
+Edits to relevant content invalidate approval; revocation stops future matching. Resolved incidents receive no new advice. Old advice is marked inactive when its review or scope changes. An advisory match does not prove an action is unsafe and never automatically blocks a merge.
+
+With no Supabase URL, the library/advisor can use temporary process memory in isolated local use; the full incident API still needs Supabase. Configured storage failures return 503 rather than silently claiming an in-memory save succeeded. Exercise runs are process-local; saved learning records retain practice metadata through the library.
+
+## Notifications without watching the dashboard
+
+| Path | Setup | Delivery behavior |
+| --- | --- | --- |
+| Guardrail CI notifications | Backend `NOTIFICATION_SECRET`, valid `SLACK_BOT_TOKEN`, enabled matching preferences; Actions repository variable `APP_URL` and secret `NOTIFICATION_SECRET` | Saved events/deliveries, retries and 60-second claims; at-least-once behavior during send/save failures |
+| Incident companion summaries | Valid backend `SLACK_BOT_TOKEN` and `SLACK_INCIDENT_CHANNEL` | Best-effort summary after saving advice; this path has no durable retry queue |
+
+Actions `APP_URL` is the backend origin; its secret must match the backend. Notification-reporting failures do not change the capacity verdict. Preferences support service/environment/event filters and a test destination; testing sends a real message when configured.
+
+## Privacy boundaries
+
+| Input/path | Actual boundary |
+| --- | --- |
+| Local screen capture | OCR/redaction runs on the engineer's machine. Only sanitized text is posted; pixels remain local. |
+| Browser/API image upload | Image bytes reach the API host. OCR/redaction runs there; the model receives text, not pixels. |
+| Screen processing failure | Capture is rejected; there is no model retry with the raw image. |
+| Slack/manual text | Can be sent to the model and stored in incident memory; this path has no universal pre-ingestion redaction guarantee. |
+| Advisor retrieval | Sanitizes its lesson snapshots and incident text before embedding; it does not retroactively sanitize the original incident pipeline. |
+| Library export | Recursively redacts text, including nested practice/attribution fields, with a regex fallback. |
+
+Credential patterns and optional Presidio reduce disclosure risk; the regex fallback has more limited personal-data coverage. Detection can miss secrets or PII. Test with synthetic data before sensitive use. Event text is sent as query parameters by the capture/manual API paths, so protect API/proxy logs as well as the database.
+
+`LOBSTER_TRAP_BASE_URL` optionally routes text completions to `<base>/chat/completions`, including declared intent metadata. Embeddings still call Google directly. Proxy configuration is not proof of policy coverage. The ingestion pipeline does not send images to a vision model.
+
+## Configuration
+
+[backend/app/config.py](backend/app/config.py) defines settings. Start the API from `backend/` to load `backend/.env`.
+
+| Variable | Purpose |
+| --- | --- |
+| `SUPABASE_URL`, `SUPABASE_KEY` | Incident database connection |
+| `SUPABASE_SERVICE_KEY` | Backend-only access, including protected advisor tables |
+| `GEMINI_API_KEY` | Generation and embeddings |
+| `GEMINI_MODEL` | Default `gemini-3.5-flash-lite`; explicit values override it |
+| `GEMINI_EMBEDDING_MODEL` | Default `gemini-embedding-001`, requests 768 dimensions; legacy incident SQL uses 1536 (see architecture) |
+| `GEMINI_VISION_MODEL` | Legacy field; screen ingestion remains text-only |
+| `LOBSTER_TRAP_BASE_URL` | Optional text-completion proxy base URL |
+| `EXPERIENCE_REVIEW_SECRET` | Workspace key for lesson approval/revocation |
+| `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET` | Slack credentials |
+| `SLACK_INCIDENT_CHANNEL` | Incident/lesson channel; incoming listener compares the Slack channel ID |
+| `SLACK_NOTIFIER_CHANNEL` | Default guardrail notification destination |
+| `NOTIFICATION_SECRET` | Shared secret checked by notification ingest |
+| `NOTIFICATION_MAX_RETRIES`, `NOTIFICATION_RETRY_BASE_SECONDS` | Guardrail delivery retry settings |
+| `WARNING_SIMILARITY_THRESHOLD` | Historical warning threshold, separate from companion matching |
+| `CORS_ORIGINS` | JSON array of allowed frontend origins |
+| `HOST`, `PORT`, `SCREEN_CAPTURE_INTERVAL` | API/capture connection and interval settings |
+
+The rule loader reads `DEJAVU_RULE_DIR`/`DEJAVU_DRAFT_DIR`; GitHub status reads `GITHUB_TOKEN`/`GH_TOKEN`. Deployed frontends use public `VITE_API_BASE_URL` for the backend origin. Never put service/review secrets in `VITE_` variables.
+
+Generation/embedding SDK calls use verified HTTPS REST transport, bounded requests and background threads. The advisor waits five seconds for its embedding before keyword fallback; an underlying SDK call can continue up to its 30-second limit. The legacy `google-generativeai` dependency still emits a deprecation warning.
+
+## Optional agents and deployment
+
+Install Tesseract on the capture machine. From `backend/`, with its environment active:
 
 ```bash
-# Set DEFAULT_INCIDENT_ID in environment
-DEFAULT_INCIDENT_ID=<your-incident-uuid> python agents/slack-listener/listen.py
+python -m pip install -r requirements/screen-capture.txt
+PYTHONPATH=. DEFAULT_INCIDENT_ID=YOUR_INCIDENT_UUID CAPTURE_MODE=interval \
+  python ../agents/screen-capture/capture.py
+# CAPTURE_MODE=keystroke selects the alternative local capture mode.
+
+PYTHONPATH=. DEFAULT_INCIDENT_ID=YOUR_INCIDENT_UUID \
+  python ../agents/slack-listener/listen.py
 ```
 
-## API Endpoints
+Replace `YOUR_INCIDENT_UUID` with an incident created in the app. These examples use POSIX environment syntax. `PYTHONPATH=.` supplies backend imports, and the working directory supplies `.env`. The Slack sidecar has its own pipeline/process and does not share the API WebSocket hub; validate Socket Mode, attachment ingestion and frontend push behavior separately. FastAPI does not start it.
 
-Interactive OpenAPI docs: `http://localhost:8000/docs` (when the backend is running).
+[Compose](docker/docker-compose.yml) runs from `docker/` with `docker compose up --build`, using `backend/.env`, API port 8000 and UI port 3000. The current container build contexts do not package repository-root `.dejavu`, `deploy` and `tools` assets. Supply those assets and persistent rule storage for a complete hosted guardrail demo; the documented local demo uses the full checkout.
 
-### Incidents
-- `POST /api/incidents/` - Create incident
-- `GET /api/incidents/` - List incidents
-- `GET /api/incidents/{id}` - Get incident
-- `PATCH /api/incidents/{id}` - Update incident
-- `POST /api/incidents/{id}/resolve` - Resolve incident
-- `DELETE /api/incidents/{id}` - Delete incident
+For split deployment, configure frontend `VITE_API_BASE_URL`, backend `CORS_ORIGINS`, and the API host's `PORT`. [Railway configuration](backend/railway.toml) and the [backend Dockerfile](backend/Dockerfile) are included. These files do not prove a live deployment is ready.
 
-### Events
-- `POST /api/events/text` - Create text event
-- `POST /api/events/image` - Create image event
-- `GET /api/events/incident/{id}` - Get events for incident
-- `GET /api/events/incident/{id}/analysis` - Analysis for incident events
+## Tests and verification
 
-### Predictions (cascade / risk)
-- `GET /api/predictions/incident/{id}` - List predictions for an incident
-- `GET /api/predictions/incident/{id}/accuracy` - Accuracy summary
-- `POST /api/predictions/generate/{id}` - Generate predictions
-- `POST /api/predictions/{prediction_id}/outcome` - Record outcome
-
-### Post-Mortems
-- `POST /api/postmortems/generate/{id}` - Generate post-mortem
-- `GET /api/postmortems/incident/{id}` - Get post-mortem
-- `GET /api/postmortems/incident/{id}/markdown` - Export as markdown
-
-### Demo (local / hackathon demos without live Slack)
-- `POST /api/demo/seed` - Seed demo data
-- `POST /api/demo/seed-warnings` - Seed warning-related demo data
-- `POST /api/demo/replay` - Replay demo scenario
-- `POST /api/demo/dejavu-scenario` - One-click live déjà vu demo (historical precedent + streamed live incident)
-
-### WebSocket
-- `ws://localhost:8000/ws/{client_id}` - Real-time updates
-
-## Automated tests
-
-From the repository root, install `backend/requirements/test.txt`, then run:
+From the repository root:
 
 ```bash
+python -m pip install -r backend/requirements/test.txt uvicorn
 python -m pytest backend/tests -q
 npm ci --prefix frontend
 npm run build --prefix frontend
+(cd frontend && npx playwright install chromium && npm run test:e2e)
 ```
 
-Tests disable external networking and clear integration credentials. HTTP regression tests cover Experience Library routes, seeding, import/export, draft review, storage failure and the CLI-to-notification API contract. See [`docs/INTEGRATION_FIXES.md`](docs/INTEGRATION_FIXES.md) for browser verification and setup details.
+Browser tests launch a test API and Vite on ports 8000/3000. Keep them free: local Playwright may otherwise reuse existing servers. Linux may require `npx playwright install --with-deps chromium`.
 
-## Manual smoke test
+The merged companion implementation passed **295 offline backend tests, two browser workflows and the production frontend build** in [hosted CI](https://github.com/TheLoneSynapse-duo/test-final-phase/actions/runs/47498096328). The checked-in deployment also passes the local capacity check at 153/160 connections. External provider/delivery boundaries are replaced in tests; this does not prove live Slack delivery, OCR accuracy, migrations or quotas in another environment. See [integration verification](docs/INTEGRATION_FIXES.md).
 
-With backend and frontend running, and Supabase migrations applied:
+## Limits
 
-1. Open `http://localhost:3000` and confirm the app loads.
-2. `GET http://localhost:8000/health` returns JSON with `"status": "healthy"`, `version`, and boolean `config` flags (Supabase, Gemini, Slack tokens, optional security proxy)—**no secrets**.
-3. Create an incident via `POST /api/incidents/` or the UI, then add a text event via `POST /api/events/text` or the UI; confirm it appears in the timeline.
-4. Optional: call `POST /api/demo/seed` then explore the UI and WebSocket-driven updates.
+- One executable capacity-rule class and one bundled UI target; CPU/memory/retry lessons remain advisory.
+- Capacity arithmetic depends on the printed assumptions; old-revision connection overlap, multiple worker pools and external poolers are not modelled.
+- Review uses a shared workspace key and attribution label, not authenticated reviewer identities. The wider prototype lacks tenant authentication and needs trusted access.
+- AI forecasts/retrieval require human review. No measured prediction accuracy, prevented-outage count or guaranteed hackathon outcome is claimed.
+- Rule adoption writes local files. Persistent deployment storage and committing rules into CI authority remain operator responsibilities.
 
-## Environment Variables
+## Team and license
 
-| Variable | Description |
-|---|---|
-| `GEMINI_API_KEY` | Google Gemini API key |
-| `LOBSTER_TRAP_BASE_URL` | Optional Policy & DPI Security Proxy OpenAI-compatible base URL (e.g. `http://127.0.0.1:8080/v1beta/openai`); omit it to call Gemini directly |
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_KEY` | Supabase anon key |
-| `SUPABASE_SERVICE_KEY` | Supabase service role key (server-side operations) |
-| `EXPERIENCE_REVIEW_SECRET` | Separate workspace key required to approve/revoke lessons for live advice; keep it out of frontend environment variables |
-| `SLACK_BOT_TOKEN` | Slack bot OAuth token |
-| `SLACK_APP_TOKEN` | Slack app-level token |
-| `SLACK_SIGNING_SECRET` | Slack signing secret |
-| `SLACK_INCIDENT_CHANNEL` | Slack channel ID to monitor |
-| `SCREEN_CAPTURE_ENABLED` | Enable screen capture (true/false) |
-| `SCREEN_CAPTURE_INTERVAL` | Capture interval in seconds |
-| `WARNING_SIMILARITY_THRESHOLD` | Similarity threshold for warnings (0-1) |
-
-## Reviewed incident companion
-
-The Experience Library now feeds reviewed lessons into **new action events** in the incident pipeline, including Slack/text ingestion and the explicit demo event path. Advice includes the original attribution, evidence, recorded resolution, prevention checklist, reviewer and matching terms. It is a retrieval aid, not proof that an action will fail, and never creates or adopts an executable deployment rule automatically.
-
-1. Apply migrations through `009_experience_advisor.sql`. Configure the backend `SUPABASE_SERVICE_KEY` (the new tables deny browser/anon access) and a separate random `EXPERIENCE_REVIEW_SECRET`.
-2. Open a lesson in **Experiences → Use in live incidents**. Review its source and evidence, enter an explicit service/environment and reviewer label, and approve using the workspace review key. The key is not stored in browser storage or returned by the API. The label is attribution; this prototype does not authenticate individual reviewer identities.
-3. Open an incident and save its **Incident companion** scope, optionally including technology tags. Only subsequent action events are matched. Imported or seeded demo lessons start unapproved; an imported `verified` flag grants no authority.
-4. Matching requires exact service/environment and meaningful technical word overlap. Disjoint explicit technology tags exclude a lesson. A compatible provider embedding also must meet the similarity threshold; provider errors, timeouts or different model spaces use clearly labelled keyword fallback. Embedding calls have a five-second application wait budget; underlying SDK requests remain bounded at 30 seconds. Only sanitized lesson/incident text is submitted by this advisor.
-5. Advice is saved before WebSocket delivery and reloaded on reconnect/poll. Stable IDs suppress repeats for the same incident, lesson content and scope. **Useful / Irrelevant** stores shared team feedback; irrelevant advice remains visible in history and the same revision is not emitted again. Editing relevant lesson content invalidates approval; revocation excludes future matches. Older advice is marked inactive if its approval or scope changes.
-
-With no configured Supabase, advisor state uses explicitly labelled temporary process memory and does not survive a backend restart. Configured storage failures return HTTP 503 rather than claiming a successful local save. Incident capture continues if the advisor fails. The existing connected Slack incident channel receives a best-effort advice summary; failures do not erase the saved advice and channel delivery is not a guaranteed notification queue. Review writes require the workspace key; deploy behind trusted workspace access because the rest of this prototype does not provide tenant authentication.
-
-Validation covers import → approval → live action → sourced advice → feedback, stale/revoked reviews, scope and technology exclusion, unrelated actions, redaction before embeddings, model compatibility, duplicate inserts, storage failures, pipeline continuity and browser reloads. Fixtures are synthetic and send no real Slack messages.
-
-## Team
-
-**APEX SYNAPSE** — built for **HackWithHyderabad 4.0**.
-
-## License
-
-[MIT](LICENSE) © 2026 APEX SYNAPSE
+**APEX SYNAPSE** · [MIT](LICENSE).
