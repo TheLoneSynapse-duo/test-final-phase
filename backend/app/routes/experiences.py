@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from app.guardrails.rules import build_draft, save_rule, validate_rule
+from app.guardrails.rules import (
+    build_draft, default_draft_dir, default_rule_dir, load_rules, save_rule, validate_rule,
+)
 from app.models.experience import (
     DraftRuleFromExperience,
     Experience,
@@ -20,13 +24,31 @@ from app.models.experience import (
 )
 from app.services.experience_library import (
     ExperienceLibrary,
+    ExperienceStorageError,
     _sanitize_export,
     seed_demo_experiences,
 )
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/experiences", tags=["experiences"])
+class ExperienceRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def storage_errors(request):
+            try:
+                return await handler(request)
+            except ExperienceStorageError as exc:
+                logger.error("Experience storage unavailable: %s", exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Experience storage is unavailable. Check the database connection and apply migrations 006 and 007.",
+                ) from exc
+
+        return storage_errors
+
+
+router = APIRouter(prefix="/api/experiences", tags=["experiences"], route_class=ExperienceRoute)
 
 # Module-level library instance (uses Supabase when configured)
 _library = ExperienceLibrary()
@@ -35,11 +57,16 @@ _library = ExperienceLibrary()
 _seed_done = False
 
 
-def _get_library() -> ExperienceLibrary:
+_seed_lock = asyncio.Lock()
+
+
+async def _get_library() -> ExperienceLibrary:
     global _seed_done
     if not _seed_done:
-        seed_demo_experiences(_library)
-        _seed_done = True
+        async with _seed_lock:
+            if not _seed_done:
+                await seed_demo_experiences(_library)
+                _seed_done = True
     return _library
 
 
@@ -75,38 +102,30 @@ def _reset_exercise_state(exercise_id: str) -> bool:
 
 # ── Experience CRUD ──────────────────────────────────────────────────────────
 
-@router.post("/experiences", response_model=Experience)
+@router.post("", response_model=Experience)
 async def create_experience(payload: ExperienceCreate):
     """Create a new experience record."""
-    library = _get_library()
+    library = await _get_library()
     try:
         return await library.create_experience(payload)
+    except ExperienceStorageError:
+        raise
     except Exception as exc:
         logger.error("Failed to create experience: %s", exc)
         raise HTTPException(status_code=500, detail=f"Failed to create experience: {exc}")
 
 
-@router.get("/experiences/{experience_id}", response_model=Experience)
-async def get_experience(experience_id: str):
-    """Get a single experience by ID."""
-    library = _get_library()
-    exp = await library.get_experience(experience_id)
-    if not exp:
-        raise HTTPException(status_code=404, detail=f"Experience {experience_id} not found")
-    return exp
-
-
-@router.get("/experiences", response_model=List[ExperienceListItem])
+@router.get("", response_model=List[ExperienceListItem])
 async def list_experiences(
     role: Optional[str] = Query(None, description="Filter by developer role"),
     level: Optional[str] = Query(None, description="Filter by experience level"),
     category: Optional[str] = Query(None, description="Filter by mistake category"),
     search: Optional[str] = Query(None, description="Search in title and summary"),
-    limit: int = Query(50, description="Maximum results"),
-    offset: int = Query(0, description="Offset for pagination"),
+    limit: int = Query(50, ge=1, le=200, description="Maximum results"),
+    offset: int = Query(0, ge=0, description="Offset for pagination"),
 ):
     """List experiences with optional filtering."""
-    library = _get_library()
+    library = await _get_library()
     return await library.list_experiences(
         role=role,
         level=level,
@@ -117,35 +136,35 @@ async def list_experiences(
     )
 
 
-@router.get("/experiences/search", response_model=List[ExperienceSearchResult])
+@router.get("/search", response_model=List[ExperienceSearchResult])
 async def search_experiences(
     q: str = Query(..., description="Search query"),
     roles: Optional[str] = Query(None, description="Comma-separated roles to filter"),
-    limit: int = Query(10, description="Maximum results"),
+    limit: int = Query(10, ge=1, le=100, description="Maximum results"),
 ):
     """Search experiences by text with relevance scoring."""
-    library = _get_library()
+    library = await _get_library()
     role_list = [r.strip() for r in roles.split(",")] if roles else None
     return await library.search_experiences(query=q, roles=role_list, limit=limit)
 
 
-@router.put("/experiences/{experience_id}", response_model=Experience)
+@router.put("/{experience_id}", response_model=Experience)
 async def update_experience(
     experience_id: str,
     payload: Dict[str, Any],
 ):
     """Update an experience record."""
-    library = _get_library()
+    library = await _get_library()
     exp = await library.update_experience(experience_id, payload)
     if not exp:
         raise HTTPException(status_code=404, detail=f"Experience {experience_id} not found")
     return exp
 
 
-@router.delete("/experiences/{experience_id}")
+@router.delete("/{experience_id}")
 async def delete_experience(experience_id: str):
     """Mark an experience as rejected (soft delete)."""
-    library = _get_library()
+    library = await _get_library()
     success = await library.delete_experience(experience_id)
     if not success:
         raise HTTPException(status_code=404, detail=f"Experience {experience_id} not found")
@@ -154,20 +173,20 @@ async def delete_experience(experience_id: str):
 
 # ── Export ───────────────────────────────────────────────────────────────────
 
-@router.get("/experiences/{experience_id}/export")
+@router.get("/{experience_id}/export")
 async def export_experience(experience_id: str):
     """Export a single experience as versioned JSON."""
-    library = _get_library()
+    library = await _get_library()
     export_data = await library.export_experience(experience_id)
     if not export_data:
         raise HTTPException(status_code=404, detail=f"Experience {experience_id} not found")
     return export_data
 
 
-@router.post("/experiences/export-selected")
+@router.post("/export-selected")
 async def export_selected_experiences(payload: Dict[str, List[str]]):
     """Export multiple selected experiences as a versioned collection."""
-    library = _get_library()
+    library = await _get_library()
     experience_ids = payload.get("experience_ids", [])
     if not experience_ids:
         raise HTTPException(status_code=400, detail="No experience_ids provided")
@@ -179,24 +198,30 @@ async def export_selected_experiences(payload: Dict[str, List[str]]):
 @router.post("/import/preview", response_model=ImportPreview)
 async def preview_import(payload: Dict[str, List[Dict[str, Any]]]):
     """Preview an import: validate, check duplicates, identify missing info."""
-    library = _get_library()
+    library = await _get_library()
     experiences_data = payload.get("experiences", [])
     return await library.preview_import(experiences_data)
 
 
+class ImportConfirmRequest(BaseModel):
+    experiences: List[Experience]
+    importing_user: Optional[str] = None
+    local_notes: Optional[str] = None
+
+
 @router.post("/import/confirm")
-async def confirm_import(payload: Dict[str, Any]):
+async def confirm_import(payload: ImportConfirmRequest):
     """Confirm and execute an import."""
-    library = _get_library()
-    experiences_data = payload.get("experiences", [])
-    importing_user = payload.get("importing_user")
-    local_notes = payload.get("local_notes")
+    library = await _get_library()
+    experiences_data = payload.experiences
+    importing_user = payload.importing_user
+    local_notes = payload.local_notes
 
     if not experiences_data:
         raise HTTPException(status_code=400, detail="No experiences to import")
 
     results = await library.import_experiences(
-        [Experience(**data) for data in experiences_data],
+        experiences_data,
         importing_user=importing_user,
         local_notes=local_notes,
     )
@@ -213,15 +238,19 @@ async def confirm_import(payload: Dict[str, Any]):
 
 # ── Draft Rule from Experience ───────────────────────────────────────────────
 
-@router.post("/experiences/{experience_id}/draft-rule")
+@router.post("/{experience_id}/draft-rule")
 async def create_draft_rule_from_experience(
     experience_id: str,
     payload: Dict[str, str],
 ):
     """Create a draft rule from a supported experience."""
-    library = _get_library()
+    library = await _get_library()
     target_service = payload.get("target_service", "checkout-api")
     target_namespace = payload.get("target_namespace", "prod")
+
+    import re
+    if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) for name in (target_service, target_namespace)):
+        raise HTTPException(status_code=422, detail="Service and namespace must be valid Kubernetes names.")
 
     draft = await library.create_draft_rule_from_experience(
         experience_id, target_service, target_namespace
@@ -237,7 +266,28 @@ async def create_draft_rule_from_experience(
                    f"Manual review required.",
         )
 
-    # Build the actual rule file
+    if not draft.automatic_enforcement_available:
+        raise HTTPException(status_code=400, detail="Automatic enforcement currently supports database connection budgets only.")
+
+    adopted, _ = load_rules(default_rule_dir())
+    drafts, _ = load_rules(default_draft_dir())
+    # Extend the adopted rule for this exact target. Its ID can differ from the
+    # service-derived candidate (checkout-db-pool-budget vs checkout-api-...).
+    matching_ids = {
+        item.rule["rule_id"] for item in adopted
+        if item.rule.get("class") == "k8s-deployment-db-pool"
+        and item.rule.get("target") == {
+            "namespace": target_namespace, "deployment": target_service, "container": target_service,
+        }
+    }
+    if len(matching_ids) > 1:
+        raise HTTPException(status_code=409, detail="Multiple capacity rules target this service. Select the rule to extend before drafting.")
+    if matching_ids:
+        draft.rule_id = matching_ids.pop()
+    draft.rule_version = max(
+        (item.rule["version"] for item in adopted + drafts if item.rule.get("rule_id") == draft.rule_id),
+        default=0,
+    ) + 1
     rule = build_draft(
         rule_id=draft.rule_id,
         version=draft.rule_version,
@@ -247,7 +297,7 @@ async def create_draft_rule_from_experience(
             "url": draft.experience_source,
             "note": "Imported from experience library",
         },
-        evidence_reference=draft.evidence_reference,
+        evidence_reference=draft.evidence_reference or f"experience:{experience_id}",
         evidence_quote=draft.experience_evidence or draft.explanation,
         target={
             "namespace": draft.target_namespace,
@@ -262,10 +312,14 @@ async def create_draft_rule_from_experience(
     )
 
     # Save the draft
-    path = save_rule(rule, "/app/.dejavu/drafts", allow_overwrite=True)
+    problems = validate_rule(rule)
+    rule["review"]["blocked_by"] = [problem["code"] for problem in problems]
+    path = save_rule(rule, default_draft_dir(), allow_incomplete_draft=True)
 
     return {
         "draft_rule": rule,
+        "ready_for_review": not problems,
+        "issues": problems,
         "draft_path": str(path),
         "draft_rule_from_experience": draft.model_dump(),
         "message": (
@@ -278,13 +332,13 @@ async def create_draft_rule_from_experience(
 
 # ── Incident Memory Integration ─────────────────────────────────────────────
 
-@router.get("/experiences/relevant")
+@router.get("/relevant")
 async def get_relevant_experiences(
     symptoms: str = Query(..., description="Comma-separated symptoms"),
     roles: Optional[str] = Query(None, description="Comma-separated roles"),
 ):
     """Find experiences relevant to current incident symptoms."""
-    library = _get_library()
+    library = await _get_library()
     symptom_list = [s.strip() for s in symptoms.split(",")]
     role_list = [r.strip() for r in roles.split(",")] if roles else None
     return await library.find_relevant_experiences(symptom_list, role_list)
@@ -292,7 +346,7 @@ async def get_relevant_experiences(
 
 # ── Health / Demo Data ───────────────────────────────────────────────────────
 
-@router.get("/experiences/demo")
+@router.get("/demo")
 async def get_demo_experiences():
     """Get the bundled demonstration experiences."""
     from app.services.experience_library import DEMO_EXPERIENCES
@@ -304,7 +358,7 @@ async def get_demo_experiences():
     }
 
 
-@router.get("/experiences/categories")
+@router.get("/categories")
 async def list_categories():
     """List available mistake categories and their descriptions."""
     from app.models.experience import MistakeCategory
@@ -400,13 +454,13 @@ class SaveLearningResponse(BaseModel):
     message: str
 
 
-@router.get("/experiences/exercises", response_model=List[ExerciseCatalogEntry])
+@router.get("/exercises", response_model=List[ExerciseCatalogEntry])
 async def list_exercise_catalog():
     """Return the catalog of available incident exercises."""
     return describe_all_exercises()
 
 
-@router.get("/experiences/exercises/{exercise_id}", response_model=ExerciseMetadata)
+@router.get("/exercises/{exercise_id}", response_model=ExerciseMetadata)
 async def get_exercise_metadata(exercise_id: str):
     """Get metadata and available steps for an exercise."""
     exercise = _get_exercise_state(exercise_id)
@@ -426,7 +480,7 @@ async def get_exercise_metadata(exercise_id: str):
     )
 
 
-@router.post("/experiences/exercises/{exercise_id}/reset")
+@router.post("/exercises/{exercise_id}/reset")
 async def reset_exercise(exercise_id: str):
     """Reset an exercise to its initial state."""
     if not _reset_exercise_state(exercise_id):
@@ -434,7 +488,7 @@ async def reset_exercise(exercise_id: str):
     return {"status": "reset", "exercise_id": exercise_id}
 
 
-@router.post("/experiences/exercises/{exercise_id}/step", response_model=ExerciseResultResponse)
+@router.post("/exercises/{exercise_id}/step", response_model=ExerciseResultResponse)
 async def run_exercise_step(
     exercise_id: str,
     request: StepRequest,
@@ -452,7 +506,7 @@ async def run_exercise_step(
     params = request.params
 
     # Validate the step name is a known public method
-    if not hasattr(exercise, step_name) or not callable(getattr(exercise, step_name)):
+    if step_name not in exercise.step_names():
         raise HTTPException(
             status_code=400,
             detail=f"Unknown step {step_name!r}. Available steps: {exercise.step_names()}",
@@ -499,7 +553,7 @@ async def run_exercise_step(
     )
 
 
-@router.get("/experiences/exercises/{exercise_id}/state", response_model=ExerciseStateResponse)
+@router.get("/exercises/{exercise_id}/state", response_model=ExerciseStateResponse)
 async def get_exercise_state(exercise_id: str):
     """Get the current state snapshot of an exercise."""
     exercise = _get_exercise_state(exercise_id)
@@ -511,7 +565,7 @@ async def get_exercise_state(exercise_id: str):
     )
 
 
-@router.post("/experiences/exercises/{exercise_id}/save-learning", response_model=SaveLearningResponse)
+@router.post("/exercises/{exercise_id}/save-learning", response_model=SaveLearningResponse)
 async def save_exercise_learning(
     exercise_id: str,
     request: SaveLearningRequest,
@@ -535,7 +589,7 @@ async def save_exercise_learning(
     if exercise is None:
         raise HTTPException(status_code=404, detail=f"Exercise {exercise_id} not found")
 
-    lib = _get_library()
+    lib = await _get_library()
 
     # Build the experience data from exercise metadata + practice record
     import_data = {
@@ -597,3 +651,14 @@ async def save_exercise_learning(
             success=False,
             message=f"Failed to save learning: {exc}",
         )
+
+
+# Static GET routes must precede this catch-all identifier route.
+@router.get("/{experience_id}", response_model=Experience)
+async def get_experience(experience_id: str):
+    """Get a single experience by ID."""
+    library = await _get_library()
+    exp = await library.get_experience(experience_id)
+    if not exp:
+        raise HTTPException(status_code=404, detail=f"Experience {experience_id} not found")
+    return exp

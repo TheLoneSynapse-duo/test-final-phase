@@ -5,6 +5,7 @@ import {
   Lightbulb, Clock, ExternalLink, FileText, Shield, Trash2
 } from 'lucide-react';
 import { experienceService } from '../services/api';
+import './Experiences.css';
 
 const roleLabels = {
   frontend_developer: 'Frontend Developer',
@@ -47,7 +48,7 @@ const statusColors = {
   unverified: 'default',
 };
 
-export default function Experiences() {
+export default function Experiences({ onOpenRules }) {
   const [experiences, setExperiences] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -57,6 +58,10 @@ export default function Experiences() {
   const [showFilters, setShowFilters] = useState(false);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [viewingExperience, setViewingExperience] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [drafting, setDrafting] = useState(false);
+  const listRequest = useRef(0);
+  const detailRequest = useRef(0);
   const [importing, setImporting] = useState(false);
   const [importPreview, setImportPreview] = useState(null);
   const [importFile, setImportFile] = useState(null);
@@ -65,6 +70,7 @@ export default function Experiences() {
   const fileInputRef = useRef(null);
 
   const fetchExperiences = useCallback(async () => {
+    const request = ++listRequest.current;
     setLoading(true);
     try {
       const params = {};
@@ -73,12 +79,15 @@ export default function Experiences() {
       if (selectedLevel) params.level = selectedLevel;
       if (selectedCategory) params.category = selectedCategory;
       const data = await experienceService.list(params);
-      setExperiences(data || []);
+      if (request === listRequest.current) setExperiences(data || []);
     } catch (e) {
       console.error('Failed to fetch experiences:', e);
-      setToast({ message: 'Failed to load experiences', type: 'error' });
+      if (request === listRequest.current) {
+        setExperiences([]);
+        setToast({ message: e.response?.data?.detail || 'Failed to load experiences', type: 'error' });
+      }
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }, [searchQuery, selectedRole, selectedLevel, selectedCategory]);
 
@@ -146,7 +155,8 @@ export default function Experiences() {
     reader.onload = async (event) => {
       try {
         const contents = JSON.parse(event.target.result);
-        const experiencesData = contents.experiences || [contents];
+        const experiencesData = Array.isArray(contents) ? contents : contents.experiences || [contents.experience || contents];
+        if (!Array.isArray(experiencesData)) throw new Error('Expected an experience or collection');
         const preview = await experienceService.importPreview(experiencesData);
         setImportPreview(preview);
       } catch (err) {
@@ -155,6 +165,7 @@ export default function Experiences() {
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleImportConfirm = async () => {
@@ -170,8 +181,8 @@ export default function Experiences() {
         local_notes: 'Imported from experience library',
       });
       setToast({
-        message: `Imported ${result.imported_count} experience(s), ${result.duplicate_count} duplicate(s)`,
-        type: result.imported_count > 0 ? 'success' : 'warning',
+        message: `Imported ${result.imported_count} experience(s), ${result.duplicate_count} duplicate(s), ${result.failed_count} failed`,
+        type: result.failed_count ? 'error' : result.imported_count > 0 ? 'success' : 'warning',
       });
       setImportPreview(null);
       setImportFile(null);
@@ -179,40 +190,93 @@ export default function Experiences() {
       fetchExperiences();
     } catch (e) {
       console.error('Import failed:', e);
-      setToast({ message: 'Import failed', type: 'error' });
+      setToast({ message: e.response?.data?.detail || 'Import failed', type: 'error' });
       setImporting(false);
     }
   };
 
   const handleCreateDraftRule = async (experienceId) => {
+    if (drafting) return;
+    setDrafting(true);
     try {
       const result = await experienceService.draftRule(experienceId, {
         target_service: 'checkout-api',
         target_namespace: 'prod',
       });
       setToast({
-        message: `Draft rule created: ${result.draft_rule_from_experience.rule_id}`,
+        message: `Draft ${result.draft_rule_from_experience.rule_id} v${result.draft_rule_from_experience.rule_version} saved. Add the verified allocation and review it in Rules.`,
         type: 'success',
+        action: onOpenRules,
       });
     } catch (e) {
       console.error('Draft rule creation failed:', e);
-      setToast({ message: 'Failed to create draft rule', type: 'error' });
+      setToast({ message: e.response?.data?.detail || 'Failed to create draft rule', type: 'error' });
+    } finally {
+      setDrafting(false);
     }
   };
 
-  const handleCopyLink = (experience) => {
-    navigator.clipboard.writeText(`/experiences/${experience.id}`);
-    setToast({ message: 'Link copied', type: 'success' });
+  const handleViewExperience = useCallback(async (id) => {
+    const request = ++detailRequest.current;
+    setDetailLoading(true);
+    try {
+      const full = await experienceService.get(id);
+      if (request === detailRequest.current) setViewingExperience(full);
+    } catch (e) {
+      if (request === detailRequest.current) setToast({ message: e.response?.data?.detail || 'Could not load experience details', type: 'error' });
+    } finally {
+      if (request === detailRequest.current) setDetailLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get('experience');
+    if (id) handleViewExperience(id);
+    return () => { ++detailRequest.current; ++listRequest.current; };
+  }, [handleViewExperience]);
+
+  const handleCopyLink = async (experience) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('experience', experience.id);
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      setToast({ message: 'Link copied', type: 'success' });
+    } catch {
+      setToast({ message: 'Clipboard access unavailable', type: 'error' });
+    }
   };
+
+  const toastElement = toast && (
+    <div className={`experience-toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
+      {toast.type === 'success' ? <CheckCircle size={14} /> : <AlertCircle size={14} />}
+      <span>{toast.message}</span>
+      {toast.action && <button onClick={toast.action}>Review draft</button>}
+      <button onClick={() => setToast(null)} aria-label="Dismiss notification"><X size={14} /></button>
+    </div>
+  );
+
+  if (detailLoading) {
+    return <div className="experiences-view" role="status">Loading experience details…</div>;
+  }
 
   if (viewingExperience) {
     return (
-      <ExperienceDetail
-        experience={viewingExperience}
-        onBack={() => setViewingExperience(null)}
-        onCopyLink={handleCopyLink}
-        onCreateDraft={handleCreateDraftRule}
-      />
+      <>
+        <ExperienceDetail
+          experience={viewingExperience}
+          onBack={() => {
+            ++detailRequest.current;
+            setViewingExperience(null);
+            const url = new URL(window.location.href);
+            url.searchParams.delete('experience');
+            window.history.replaceState(null, '', url);
+          }}
+          onCopyLink={handleCopyLink}
+          onCreateDraft={handleCreateDraftRule}
+          drafting={drafting}
+        />
+        {toastElement}
+      </>
     );
   }
 
@@ -247,7 +311,7 @@ export default function Experiences() {
           <Search size={14} className="search-icon" />
           <input
             type="text"
-            placeholder="Search experiences by title, symptom, or technology..."
+            placeholder="Search experiences by title or summary..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="search-input"
@@ -364,7 +428,7 @@ export default function Experiences() {
               experience={exp}
               selected={selectedIds.has(exp.id)}
               onSelect={() => toggleSelection(exp.id)}
-              onView={() => setViewingExperience(exp)}
+              onView={() => handleViewExperience(exp.id)}
               onCopyLink={handleCopyLink}
             />
           ))
@@ -383,13 +447,7 @@ export default function Experiences() {
         </div>
       )}
 
-      {toast && (
-        <div className="toast">
-          {toast.type === 'success' ? <CheckCircle size={14} /> : toast.type === 'error' ? <AlertCircle size={14} /> : <AlertCircle size={14} />}
-          {toast.message}
-          <button onClick={() => setToast(null)}><X size={14} /></button>
-        </div>
-      )}
+      {toastElement}
     </div>
   );
 }
@@ -399,11 +457,18 @@ function ExperienceCard({ experience, selected, onSelect, onView, onCopyLink }) 
   const remainingRoles = experience.relevant_roles?.length > 2 ? experience.relevant_roles.length - 2 : 0;
 
   return (
-    <div className={`experience-card ${selected ? 'selected' : ''}`} onClick={onView}>
+    <div className={`experience-card ${selected ? 'selected' : ''}`} onClick={onView}
+      role="button" tabIndex={0} aria-label={`Read ${experience.title}`}
+      onKeyDown={e => {
+        if (e.target === e.currentTarget && ['Enter', ' '].includes(e.key)) {
+          e.preventDefault(); onView();
+        }
+      }}>
       <div className="card-checkbox">
         <input
           type="checkbox"
           checked={selected}
+          aria-label={`Select ${experience.title}`}
           onChange={onSelect}
           onClick={(e) => e.stopPropagation()}
         />
@@ -450,7 +515,7 @@ function ExperienceCard({ experience, selected, onSelect, onView, onCopyLink }) 
   );
 }
 
-function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft }) {
+function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft, drafting }) {
   const roleBadges = experience.relevant_roles?.map(r => roleLabels[r] || r);
   const lessonList = experience.lessons || [];
   const checklist = experience.prevention_checklist || [];
@@ -674,8 +739,8 @@ function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft }) {
             </button>
             {experience.mistake_category === 'database_connections' &&
              experience.relevant_roles?.some(r => ['backend_developer', 'database_engineer'].includes(r)) && (
-              <button onClick={() => onCreateDraft(experience.id)} className="sidebar-btn primary">
-                <Shield size={12} /> Create Draft Rule
+              <button onClick={() => onCreateDraft(experience.id)} disabled={drafting} className="sidebar-btn primary">
+                <Shield size={12} /> {drafting ? 'Saving draft…' : 'Create Draft Rule'}
               </button>
             )}
           </div>
@@ -687,7 +752,7 @@ function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft }) {
 
 function ImportPreviewModal({ preview, onClose, onConfirm, importing }) {
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="experience-import-modal modal-overlay" onClick={importing ? undefined : onClose} role="dialog" aria-modal="true" aria-label="Import Preview">
       <div className="modal-content" onClick={e => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Import Preview</h2>

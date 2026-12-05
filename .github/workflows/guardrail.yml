@@ -76,7 +76,13 @@ jobs:
         env:
           NOTIFICATION_SECRET: ${{ secrets.NOTIFICATION_SECRET }}
           APP_URL: ${{ vars.APP_URL }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          if [ -z "$APP_URL" ] || [ -z "$NOTIFICATION_SECRET" ]; then
+            echo "Notifications are not configured; capacity check result is unchanged."
+            exit 0
+          fi
           python .guardrail-base/tools/dejavu_guardrail.py notify \
             --rules .guardrail-base/.dejavu/rules \
             --rule checkout-db-pool-budget \

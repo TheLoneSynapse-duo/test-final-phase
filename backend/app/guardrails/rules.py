@@ -265,10 +265,26 @@ def build_draft(
     }
 
 
-def save_rule(rule: dict, directory: Optional[Path] = None, allow_overwrite: bool = False) -> Path:
+def save_rule(
+    rule: dict,
+    directory: Optional[Path] = None,
+    allow_overwrite: bool = False,
+    *,
+    allow_incomplete_draft: bool = False,
+) -> Path:
     problems = validate_rule(rule)
-    if problems:
-        raise RuleError("; ".join(p["message"] for p in problems))
+    # Missing capacity evidence may be saved for review, never enforced/adopted.
+    incomplete_draft = (
+        allow_incomplete_draft
+        and rule.get("status") == "draft"
+        and (rule.get("review") or {}).get("status") == "pending"
+    )
+    blocking = [
+        problem for problem in problems
+        if not (incomplete_draft and problem["code"] in {"allocation", "allocation-source"})
+    ]
+    if blocking:
+        raise RuleError("; ".join(p["message"] for p in blocking))
     directory = Path(directory) if directory else default_rule_dir()
     directory.mkdir(parents=True, exist_ok=True)
     filename = f"{rule['rule_id']}.v{rule['version']}.json"

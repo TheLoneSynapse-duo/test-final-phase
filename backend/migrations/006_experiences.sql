@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS experiences (
     import_date TEXT,
     importing_user TEXT,
     local_notes TEXT,
+    local_practice JSONB,
     review_status TEXT NOT NULL DEFAULT 'pending'
 );
 

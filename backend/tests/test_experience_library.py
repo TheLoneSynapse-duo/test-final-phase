@@ -533,7 +533,8 @@ class TestDraftRuleCreation:
         )
         assert draft is not None
         assert draft.rule_id == "api-gateway-resource-limits"
-        assert draft.automatic_enforcement_available is True
+        # The shipping evaluator supports DB pools, not CPU or memory limits.
+        assert draft.automatic_enforcement_available is False
 
     def test_create_draft_rule_fails_for_unsupported_category(self):
         _run_async(self._test_unsupported_category())

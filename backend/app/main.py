@@ -9,7 +9,6 @@ from .config import settings
 from .routes import incidents, events, postmortems, websocket, demo, predictions, guardrails, experiences
 from .guardrails.notifications import NotificationDispatcher, DeliveryState
 from .guardrails.notification_storage import _build_supabase_stores
-from .services.experience_library import ExperienceLibrary, seed_demo_experiences
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -65,9 +64,7 @@ async def lifespan(app: FastAPI):
 
     # Seed demo experiences into the experience library
     try:
-        exp_library = ExperienceLibrary()
-        exp_library._ensure_tables()
-        seed_demo_experiences(exp_library)
+        await experiences._get_library()
         logger.info("Experience Library initialized with demo experiences.")
     except Exception as exc:
         logger.warning("Could not initialize Experience Library: %s", exc)

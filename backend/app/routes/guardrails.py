@@ -163,11 +163,19 @@ async def list_rules():
 @router.get("/rules/{rule_id}", summary="Read one rule, newest version unless ?version=")
 async def get_rule(rule_id: str, version: Optional[int] = None, source: Optional[str] = Query(None)):
     directory = default_draft_dir() if source == "drafts" else default_rule_dir()
-    try:
-        loaded = find_rule(rule_id, version, directory)
-    except RuleError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    return {"rule": loaded.rule, "path": str(loaded.path)}
+    if source == "drafts":
+        drafts, _ = load_rules(directory)
+        matches = [item for item in drafts if item.rule.get("rule_id") == rule_id
+                   and (version is None or item.rule.get("version") == version)]
+        if not matches:
+            raise HTTPException(status_code=404, detail="Draft rule not found")
+        loaded = max(matches, key=lambda item: item.rule.get("version", 0))
+    else:
+        try:
+            loaded = find_rule(rule_id, version, directory)
+        except RuleError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+    return {"rule": loaded.rule, "path": str(loaded.path), "issues": loaded.problems}
 
 
 @router.get("/incidents/demo", summary="Demonstration incident with recorded evidence (bundled fixture)")
@@ -342,7 +350,10 @@ async def save_draft_rule(payload: DraftRequest):
     problems = validate_rule(rule)
     if problems:
         rule["review"]["blocked_by"] = [p["code"] for p in problems]
-    path = save_rule(rule, default_draft_dir(), allow_overwrite=bool(meta.get("reused")))
+    path = save_rule(
+        rule, default_draft_dir(), allow_overwrite=bool(meta.get("reused")),
+        allow_incomplete_draft=True,
+    )
     return {
         "rule": rule,
         "saved_at": str(path),

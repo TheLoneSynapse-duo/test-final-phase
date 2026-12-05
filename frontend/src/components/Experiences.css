@@ -1,0 +1,68 @@
+.experiences-view, .experience-detail {
+  width: min(1180px, calc(100% - 32px));
+  margin: 24px auto;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 2px 24px;
+  color: #dbe3ef;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.experiences-view button, .experience-detail button, .experience-import-modal button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 9px 12px; border: 1px solid #485165; border-radius: 7px;
+  background: #252c3a; color: #edf2fa; cursor: pointer; font: inherit;
+}
+.experiences-view button:disabled, .experience-detail button:disabled, .experience-import-modal button:disabled { opacity: .5; cursor: not-allowed; }
+.experiences-view button:focus-visible, .experience-detail button:focus-visible, .experience-import-modal button:focus-visible { outline: 2px solid #a4bfff; outline-offset: 3px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .header-actions, :where(.experiences-view, .experience-detail, .experience-import-modal) .search-bar, :where(.experiences-view, .experience-detail, .experience-import-modal) .search-form, :where(.experiences-view, .experience-detail, .experience-import-modal) .detail-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-footer, :where(.experiences-view, .experience-detail, .experience-import-modal) .detail-header-info, :where(.experiences-view, .experience-detail, .experience-import-modal) .selection-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-footer { justify-content: space-between; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-header .header-left { display: flex; align-items: center; gap: 12px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-header h1, :where(.experiences-view, .experience-detail, .experience-import-modal) .detail-title { margin: 0; font-size: clamp(22px, 4vw, 32px); color: #f1f5fb; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .header-subtitle, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-date { color: #aab7cb; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .search-bar { margin: 24px 0 16px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .search-form { flex: 1; min-width: 220px; }
+.experiences-view .search-input { flex: 1; min-width: 120px; background: #171d29; color: #edf2fa; border: 1px solid #485165; border-radius: 7px; padding: 10px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-panel, :where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card, :where(.experiences-view, .experience-detail, .experience-import-modal) .detail-section, :where(.experiences-view, .experience-detail, .experience-import-modal) .sidebar-section, :where(.experiences-view, .experience-detail, .experience-import-modal) .selection-bar {
+  background: #1b2230; border: 1px solid #394358; border-radius: 10px; padding: 18px;
+}
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-panel { margin-bottom: 18px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-section + .filter-section { margin-top: 14px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-options, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-tags, :where(.experiences-view, .experience-detail, .experience-import-modal) .card-tech, :where(.experiences-view, .experience-detail, .experience-import-modal) .role-list, :where(.experiences-view, .experience-detail, .experience-import-modal) .tech-list, :where(.experiences-view, .experience-detail, .experience-import-modal) .preview-tags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-chip, :where(.experiences-view, .experience-detail, .experience-import-modal) .checklist-item { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .filter-chip { padding: 5px 9px; border: 1px solid #485165; border-radius: 6px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 16px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card { position: relative; cursor: pointer; padding-top: 42px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card:hover, :where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card.selected { border-color: #9ab6ff; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .card-checkbox { position: absolute; top: 14px; left: 18px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card .card-title { margin: 14px 0 8px; font-size: 19px; color: #eef3fb; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .experience-card .card-summary { color: #bbc7d9; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .tag, :where(.experiences-view, .experience-detail, .experience-import-modal) .tech-tag, :where(.experiences-view, .experience-detail, .experience-import-modal) .role-badge, :where(.experiences-view, .experience-detail, .experience-import-modal) .tech-chip, :where(.experiences-view, .experience-detail, .experience-import-modal) .preview-tag, :where(.experiences-view, .experience-detail, .experience-import-modal) .status-badge {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
+  padding: 3px 7px; border: 1px solid #495775; border-radius: 5px;
+}
+:where(.experiences-view, .experience-detail, .experience-import-modal) .status-verified { color: #80e4b5; }:where(.experiences-view, .experience-detail, .experience-import-modal) .status-reviewed { color: #f4cf83; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .card-footer { margin-top: 18px; }:where(.experiences-view, .experience-detail, .experience-import-modal) .selection-bar { margin-top: 18px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .loading-state, :where(.experiences-view, .experience-detail, .experience-import-modal) .empty-state { grid-column: 1 / -1; padding: 36px 16px; text-align: center; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .detail-header { margin-bottom: 22px; }:where(.experiences-view, .experience-detail, .experience-import-modal) .detail-content { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 20px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .detail-section, :where(.experiences-view, .experience-detail, .experience-import-modal) .sidebar-section { margin-top: 16px; overflow-wrap: anywhere; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .detail-section .section-title { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 16px; color: #edf2fa; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .detail-section pre { white-space: pre-wrap; }:where(.experiences-view, .experience-detail, .experience-import-modal) .symptom-item, :where(.experiences-view, .experience-detail, .experience-import-modal) .action-item, :where(.experiences-view, .experience-detail, .experience-import-modal) .outcome-item, :where(.experiences-view, .experience-detail, .experience-import-modal) .lesson-item { display: flex; align-items: baseline; gap: 8px; margin: 8px 0; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .checklist { display: grid; gap: 8px; }:where(.experiences-view, .experience-detail, .experience-import-modal) .metadata-list dd { margin: 0 0 10px; overflow-wrap: anywhere; }:where(.experiences-view, .experience-detail, .experience-import-modal) .metadata-list dt { color: #aab7cb; font-size: 12px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .source-link { color: #adcbff; overflow-wrap: anywhere; }:where(.experiences-view, .experience-detail, .experience-import-modal) .sidebar-actions { display: grid; gap: 10px; margin-top: 16px; }
+:where(.experiences-view, .experience-detail, .experience-import-modal) .confidence-meter { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }:where(.experiences-view, .experience-detail, .experience-import-modal) .confidence-bar { width: 100px; height: 6px; background: #3a4354; }:where(.experiences-view, .experience-detail, .experience-import-modal) .confidence-fill { height: 100%; background: #a2b7ff; }
+.experience-toast { position: fixed; z-index: 1000; bottom: 24px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 32px); padding: 14px 18px; background: #202c3e; color: #f0f5ff; border: 1px solid #7f9dcc; border-radius: 9px; box-shadow: 0 8px 32px #0008; }
+.experience-toast.error { border-color: #ef8d8d; }.experience-toast button { color: inherit; background: transparent; border: 0; cursor: pointer; }
+.experience-import-modal { position: fixed; inset: 0; z-index: 900; display: flex; align-items: center; justify-content: center; padding: 20px; background: #080c14cc; }
+.experience-import-modal .modal-content { width: min(700px, 100%); max-height: 85vh; overflow: auto; padding: 24px; background: #1b2230; color: #e1e9f5; border: 1px solid #52637e; border-radius: 12px; }
+.experience-import-modal .modal-header, .experience-import-modal .modal-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.experience-import-modal .preview-section { margin: 18px 0; }.experience-import-modal .preview-item { border-top: 1px solid #3b475b; padding: 16px 0; }
+.experience-import-modal a { color: #adcbff; }.experience-import-modal .errors { color: #ffb0b0; }
+@media (max-width: 700px) {
+  :where(.experiences-view, .experience-detail, .experience-import-modal) .detail-content { grid-template-columns: 1fr; }
+  :where(.experiences-view, .experience-detail, .experience-import-modal) .experiences-header, :where(.experiences-view, .experience-detail, .experience-import-modal) .search-bar { align-items: stretch; }
+  .experience-toast { bottom: 12px; font-size: 12px; }
+}

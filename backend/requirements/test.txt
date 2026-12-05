@@ -1,0 +1,13 @@
+# Lightweight offline test environment; OCR/Presidio use their supported fallback.
+pytest>=8.0
+fastapi>=0.115.0
+pydantic-settings>=2.7.0
+httpx>=0.28.0
+supabase>=2.10.0
+google-generativeai>=0.8.0
+slack-bolt>=1.21.0
+pillow>=11.0.0
+pytesseract>=0.3.13
+pyyaml>=6.0
+numpy>=2.1.0
+python-multipart>=0.0.18
