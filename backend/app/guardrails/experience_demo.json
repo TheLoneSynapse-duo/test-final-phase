@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "exported_at": "2026-04-05T12:00:00+00:00",
+  "experience_count": 1,
+  "experiences": [
+    {
+      "id": "exp-demo-db-pool",
+      "schema_version": 1,
+      "title": "DB Pool Oversubscription During Rollout",
+      "summary": "A rollout increased the combined database pool capacity beyond the service's allocation, causing connection exhaustion and request timeouts.",
+      "relevant_roles": ["backend_developer", "devops_sre", "database_engineer"],
+      "experience_level": "intermediate",
+      "technology_tags": ["postgresql", "kubernetes", "connection-pooler"],
+      "service_tags": ["checkout-api", "order-service"],
+      "mistake_category": "database_connections",
+      "symptoms": [
+        "Connection timeout errors in application logs",
+        "Increasing database connection count",
+        "Request latency spike during rollout"
+      ],
+      "impact": "Checkout API became intermittently unavailable for 23 minutes during the rollout window.",
+      "contributing_action": "Deployment configuration was updated to increase max_connections without updating the allocation record.",
+      "contributing_configuration": "deployment.yaml: resources.limits.db_pool_size set to 255 without corresponding allocation update.",
+      "evidence": "Database metrics showed 255 active connections vs 160 allocated. Application logs showed 'connection timeout' errors starting 5 minutes after rollout.",
+      "root_cause_confidence": 0.9,
+      "actions_attempted": [
+        "Rolled back the deployment to previous configuration",
+        "Increased connection pooler capacity temporarily",
+        "Investigated connection leak hypothesis"
+      ],
+      "outcomes": [
+        "Rollback restored service within 8 minutes",
+        "Connection pooler capacity increase prevented immediate re-occurrence",
+        "Connection leak investigation found no leak — the issue was capacity, not leakage"
+      ],
+      "resolution": "Rolled back deployment, updated allocation record to reflect actual usage, implemented pre-rollout capacity check.",
+      "lessons": [
+        "Always verify database allocation before increasing pool size in deployment",
+        "Use the guardrail checker before merging deployment changes",
+        "Capacity changes should include a corresponding allocation update"
+      ],
+      "prevention_checklist": [
+        "Run dejavu_guardrail.py check before merging",
+        "Verify allocation matches deployment configuration",
+        "Include capacity calculations in PR description"
+      ],
+      "source": {
+        "author": "DejaVu Ops Demo",
+        "author_expertise_basis": "Based on the bundled incident fixture",
+        "original_url": "https://github.com/example/dejavu-ops/blob/main/backend/.dejavu/fixtures/incident-checkout-pool-2026-03.json",
+        "reference": "incident-checkout-pool-2026-03",
+        "source_type": "demo",
+        "organization": "DejaVu Ops"
+      },
+      "incident_date": "2026-03-15",
+      "published_at": "2026-03-20",
+      "updated_at": "2026-03-20",
+      "verification_status": "verified",
+      "review_status": "approved"
+    }
+  ]
+}

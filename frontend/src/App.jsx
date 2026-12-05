@@ -5,9 +5,10 @@ import {
   Brain, AlertTriangle, CheckCircle, Clock, Zap, Activity, Image, Loader2,
   X, ChevronRight, MessageSquare, Monitor, Lightbulb, Eye, FileText, Download,
   Database, Plus, Sparkles, ArrowRight, TrendingUp, Shield, ShieldCheck, Users, Play,
-  Terminal, Radio, Flame, Network, GitBranch, ArrowUp
+  Terminal, Radio, Flame, Network, GitBranch, ArrowUp, BookOpen
 } from 'lucide-react';
-import { incidentService, eventService, postmortemService, demoService, predictionService } from './services/api';
+import { incidentService, eventService, postmortemService, demoService, predictionService, experienceService } from './services/api';
+import Experiences from './components/Experiences';
 import wsService from './services/websocket';
 import PredictionModal from './components/PredictionModal';
 import ScreenFlash from './components/ScreenFlash';
@@ -483,6 +484,14 @@ export default function App() {
           >
             <ShieldCheck size={11} /> Rules
           </button>
+          <button
+            type="button"
+            onClick={() => setNav('experiences')}
+            className={`switch-btn ${nav === 'experiences' ? 'active' : ''}`}
+            aria-pressed={nav === 'experiences'}
+          >
+            <BookOpen size={11} /> Experiences
+          </button>
         </nav>
 
         <div className="chassis-status">
@@ -504,6 +513,8 @@ export default function App() {
       </div>
 
       {nav === 'rules' && <RulesView onOpenDeployCheck={() => setNav('deploy')} />}
+
+      {nav === 'experiences' && <Experiences />}
 
       {nav === 'incidents' && (currentIncident ? (boardMode ? (
         /* ── board mode: inside the processor ── */

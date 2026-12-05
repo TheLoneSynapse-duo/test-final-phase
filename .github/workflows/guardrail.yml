@@ -65,7 +65,8 @@ jobs:
             --rule checkout-db-pool-budget \
             --base "origin/${{ github.base_ref }}" \
             --head . \
-            --github
+            --github \
+            --result-file /tmp/guardrail-result.json
 
       # Post check events to the notification service (auth via NOTIFICATION_SECRET).
       # This runs even if the evaluator fails, so reporting/notification still
@@ -81,4 +82,5 @@ jobs:
             --rule checkout-db-pool-budget \
             --app-url "$APP_URL" \
             --secret "$NOTIFICATION_SECRET" \
-            --github
+            --github \
+            --result-file /tmp/guardrail-result.json
