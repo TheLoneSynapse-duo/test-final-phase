@@ -5,14 +5,12 @@ import datetime as dt
 import hashlib
 import logging
 import re
-import secrets
-import time
 from datetime import timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
-
 from slack_sdk import WebClient
 
 from app.config import settings
@@ -23,6 +21,8 @@ logger = logging.getLogger(__name__)
 _CHANNEL_LINK_RE = re.compile(r"<(?P<kind>#|@)(?P<id>[A-Z0-9]+)>")
 def _plain_text(text: str) -> str:
     return _CHANNEL_LINK_RE.sub(r"\g<kind>\g<id>", text)
+
+_SANITIZER = None
 
 # ── stored model ─────────────────────────────────────────────────────────────
 
@@ -45,7 +45,7 @@ class PreferencesStore:
     def load(self) -> NotificationPreferences:
         raise NotImplementedError
 
-    async def save(self, prefs: NotificationPreferences) -> None:
+    def save(self, prefs: NotificationPreferences) -> None:
         raise NotImplementedError
 
 class MemoryPreferencesStore(PreferencesStore):
@@ -54,32 +54,33 @@ class MemoryPreferencesStore(PreferencesStore):
     def load(self) -> NotificationPreferences:
         return self._store.get("preferences", NotificationPreferences())
 
-    async def save(self, prefs: NotificationPreferences) -> None:
+    def save(self, prefs: NotificationPreferences) -> None:
         self._store["preferences"] = prefs
 
 # ── notification pipeline ────────────────────────────────────────────────────
 
-class NotificationDelivery:
+class DeliveryState(str, Enum):
+    PENDING = "pending"
+    SENT = "sent"
+    RETRYING = "retrying"
+    FAILED = "failed"
+
+class NotificationDelivery(BaseModel):
     id: str
     event_id: str
     service: str
     environment: str
+    pull_request: Optional[str] = None
+    commit_sha: Optional[str] = None
     channel: str
     state: str
-    attempts: int
-    last_attempt_at: Optional[str]
-    last_error: Optional[str]
-    message_ts: Optional[str]
-    next_retry_at: Optional[str]
+    attempts: int = 0
+    last_attempt_at: Optional[str] = None
+    last_error: Optional[str] = None
+    message_ts: Optional[str] = None
+    next_retry_at: Optional[str] = None
     created_at: str
     updated_at: str
-
-    def __init__(self, **kwargs: Any) -> None:
-        for k, v in kwargs.items():
-            if hasattr(self, k):
-                setattr(self, k, v)
-            else:
-                object.__setattr__(self, k, v)
 
 class DeliveryStore:
     def list_pending(self, before: Optional[str] = None) -> List[NotificationDelivery]:
@@ -91,12 +92,23 @@ class DeliveryStore:
     def upsert(self, delivery: NotificationDelivery) -> NotificationDelivery:
         raise NotImplementedError
 
+class MemoryEventStore:
+    _events: Dict[str, Any] = {}
+
+    def save(self, event: Any) -> Any:
+        if not event.id:
+            event.id = event.event_id
+        self._events[event.event_id] = event
+        return event
+
+    def get(self, event_id: str) -> Optional[Any]:
+        return self._events.get(event_id)
+
 class MemoryDeliveryStore(DeliveryStore):
     _deliveries: Dict[str, NotificationDelivery] = {}
-    _sequence = 0
 
     def list_pending(self, before: Optional[str] = None) -> List[NotificationDelivery]:
-        out = [d for d in self._deliveries.values() if d.state in ("pending", "retrying")]
+        out = [d for d in self._deliveries.values() if d.state in (DeliveryState.PENDING, DeliveryState.RETRYING)]
         if before:
             out = [d for d in out if d.next_retry_at and d.next_retry_at <= before]
         return sorted(out, key=lambda d: d.next_retry_at or "")
@@ -110,37 +122,32 @@ class MemoryDeliveryStore(DeliveryStore):
 
 # ── event model ───────────────────────────────────────────────────────────────
 
-class CheckEvent:
+class CheckEvent(BaseModel):
+    id: str
+    event_id: str
     service: str
     environment: str
-    pull_request: Optional[str]
+    pull_request: Optional[str] = None
     commit_sha: str
-    workflow_run_id: Optional[str]
-    workflow_run_attempt: Optional[int]
+    workflow_run_id: Optional[str] = None
+    workflow_run_attempt: Optional[int] = None
     rule_id: str
     rule_version: int
     check_state: str
-    conclusion: Optional[str]
-    summary: str
-    offending_file: Optional[str]
-    offending_line: Optional[int]
-    offending_text: Optional[str]
-    calculation: Optional[str]
-    suggested_math: Optional[str]
-    suggested_setting: Optional[str]
-    allocation: Optional[int]
-    peak_pods: Optional[int]
-    incident_id: Optional[str]
-    evidence_quote: Optional[str]
-    local_command: Optional[str]
+    conclusion: Optional[str] = None
+    summary: str = ""
+    offending_file: Optional[str] = None
+    offending_line: Optional[int] = None
+    offending_text: Optional[str] = None
+    calculation: Optional[str] = None
+    suggested_math: Optional[str] = None
+    suggested_setting: Optional[str] = None
+    allocation: Optional[int] = None
+    peak_pods: Optional[int] = None
+    incident_id: Optional[str] = None
+    evidence_quote: Optional[str] = None
+    local_command: Optional[str] = None
     timestamp: str
-
-    def __init__(self, **kwargs: Any) -> None:
-        for k, v in kwargs.items():
-            if hasattr(self, k):
-                setattr(self, k, v)
-            else:
-                object.__setattr__(self, k, v)
 
 # ── dispatcher ────────────────────────────────────────────────────────────────
 
@@ -149,10 +156,12 @@ class NotificationDispatcher:
         self,
         prefs_store: PreferencesStore,
         delivery_store: DeliveryStore,
+        event_store: MemoryEventStore,
         slack_webhook: Optional[WebClient] = None,
     ) -> None:
         self.prefs_store = prefs_store
         self.delivery_store = delivery_store
+        self.event_store = event_store
         self._webhook = slack_webhook
 
     async def store_event(
@@ -182,6 +191,8 @@ class NotificationDispatcher:
     ) -> NotificationDelivery:
         event_id = _event_id(service, environment, commit_sha, rule_id, rule_version, check_state)
         event = CheckEvent(
+            id="",
+            event_id=event_id,
             service=service,
             environment=environment,
             pull_request=pull_request,
@@ -206,23 +217,36 @@ class NotificationDispatcher:
             local_command=local_command,
             timestamp=_now_iso(),
         )
+        event = self.event_store.save(event)
         delivery = await self._enqueue(event)
         return delivery
 
     async def _enqueue(self, event: CheckEvent) -> NotificationDelivery:
         pending = self.delivery_store.list_pending()
         for p in pending:
-            if (p.event_id == event.event_id and p.state in ("pending", "retrying")):
-                p.next_retry_at = _now_iso()
-                return self.delivery_store.upsert(p)
+            if p.event_id == event.event_id and p.state in (DeliveryState.PENDING, DeliveryState.RETRYING):
+                return p
+
+        existing_sent = self._existing_sent_for(event)
+        if existing_sent and existing_sent.commit_sha != event.commit_sha:
+            logger.info(
+                "Skipping delivery for commit %s when newer commit %s already sent: %s",
+                (event.commit_sha[:12] if event.commit_sha else "unknown"),
+                (existing_sent.commit_sha[:12] if existing_sent.commit_sha else "unknown"),
+                existing_sent.id,
+            )
+            return existing_sent
+
         delivery_id = _delivery_id(event.event_id, _now_iso())
         delivery = NotificationDelivery(
             id=delivery_id,
             event_id=event.event_id,
             service=event.service,
             environment=event.environment,
+            pull_request=event.pull_request,
+            commit_sha=event.commit_sha,
             channel=self._channel_for(event),
-            state="pending",
+            state=DeliveryState.PENDING,
             attempts=0,
             last_attempt_at=None,
             last_error=None,
@@ -233,15 +257,29 @@ class NotificationDispatcher:
         )
         return self.delivery_store.upsert(delivery)
 
+    def _existing_sent_for(self, event: CheckEvent) -> Optional[NotificationDelivery]:
+        for d in self.delivery_store._deliveries.values():
+            if d.state != DeliveryState.SENT:
+                continue
+            if d.service != event.service or d.environment != event.environment:
+                continue
+            if event.pull_request and d.pull_request != event.pull_request:
+                continue
+            if d.commit_sha != event.commit_sha:
+                return d
+        return None
+
     def _channel_for(self, event: CheckEvent) -> str:
         prefs = self.prefs_store.load()
-        return prefs.test_destination or prefs.slack_channel or "guardrail"
+        if prefs.enabled:
+            return prefs.slack_channel or "guardrail"
+        return "guardrail"
 
     async def dispatch_pending(self, until: Optional[str] = None) -> List[NotificationDelivery]:
         pending = self.delivery_store.list_pending(before=until)
         results: List[NotificationDelivery] = []
         for delivery in pending:
-            event = await self._lookup_event(delivery)
+            event = self._lookup_event(delivery)
             if event is None:
                 continue
             try:
@@ -249,34 +287,40 @@ class NotificationDispatcher:
                 results.append(result)
             except Exception as exc:
                 logger.warning("Dispatch failed for %s: %s", delivery.id, exc)
-                delivery.state = "failed"
+                delivery.state = DeliveryState.FAILED
                 delivery.last_error = f"{exc.__class__.__name__}: {exc}"
                 delivery.updated_at = _now_iso()
                 self.delivery_store.upsert(delivery)
                 results.append(delivery)
         return results
 
-    async def _lookup_event(self, delivery: NotificationDelivery) -> Optional[CheckEvent]:
-        return _reconstruct_event(delivery)
+    def _lookup_event(self, delivery: NotificationDelivery) -> Optional[CheckEvent]:
+        event = self.event_store.get(delivery.event_id)
+        if event is None:
+            return None
+        return event
 
     async def _send(self, event: CheckEvent, delivery: NotificationDelivery) -> NotificationDelivery:
         if not settings.SLACK_BOT_TOKEN:
-            delivery.state = "failed"
+            delivery.state = DeliveryState.FAILED
             delivery.last_error = "SLACK_BOT_TOKEN not configured"
             delivery.updated_at = _now_iso()
             self.delivery_store.upsert(delivery)
             return delivery
         try:
-            message = _build_message(event)
+            text, blocks = _build_message(event)
             client = self._webhook or WebClient(token=settings.SLACK_BOT_TOKEN)
-            response = await asyncio.to_thread(
-                client.chat_postMessage,
-                channel=delivery.channel,
-                text=message["text"],
-                blocks=message["blocks"],
-            )
+            try:
+                response = await asyncio.to_thread(
+                    client.chat_postMessage,
+                    channel=delivery.channel,
+                    text=text,
+                    blocks=blocks,
+                )
+            except Exception as http_err:
+                raise http_err
             ts = response.get("ts")
-            delivery.state = "sent"
+            delivery.state = DeliveryState.SENT
             delivery.message_ts = ts
             delivery.last_attempt_at = _now_iso()
             delivery.last_error = None
@@ -287,7 +331,50 @@ class NotificationDispatcher:
             return delivery
         except Exception as exc:
             logger.warning("Slack send failed for %s: %s", delivery.id, exc)
-            delivery.state = "retrying"
+            delivery.last_error = f"{exc.__class__.__name__}: {exc}"
+            delivery.last_attempt_at = _now_iso()
+
+            delivery.attempts += 1
+
+            # Check if max retries exhausted; if so, mark failed instead of retrying.
+            if delivery.attempts >= settings.NOTIFICATION_MAX_RETRIES:
+                delivery.state = DeliveryState.FAILED
+                delivery.next_retry_at = None
+            else:
+                delivery.state = DeliveryState.RETRYING
+                backoff = min(
+                    settings.NOTIFICATION_RETRY_BASE_SECONDS * (2 ** (delivery.attempts - 1)),
+                    300,
+                )
+                delivery.next_retry_at = _iso_after(backoff)
+
+            delivery.updated_at = _now_iso()
+            self.delivery_store.upsert(delivery)
+            return delivery
+
+    async def update_delivery(self, delivery_id: str, event: CheckEvent) -> Optional[NotificationDelivery]:
+        delivery = self.delivery_store.get(delivery_id)
+        if delivery is None or delivery.state != DeliveryState.SENT:
+            return None
+        if not settings.SLACK_BOT_TOKEN:
+            return None
+        try:
+            text, blocks = _build_message(event, edit=True)
+            client = self._webhook or WebClient(token=settings.SLACK_BOT_TOKEN)
+            response = await asyncio.to_thread(
+                client.chat_update,
+                channel=delivery.channel,
+                ts=delivery.message_ts,
+                text=text,
+                blocks=blocks,
+            )
+            delivery.message_ts = response.get("ts") or delivery.message_ts
+            delivery.updated_at = _now_iso()
+            self.delivery_store.upsert(delivery)
+            return delivery
+        except Exception as exc:
+            logger.warning("Slack update failed for %s: %s", delivery.id, exc)
+            delivery.state = DeliveryState.RETRYING
             delivery.last_error = f"{exc.__class__.__name__}: {exc}"
             delivery.last_attempt_at = _now_iso()
             backoff = min(
@@ -312,10 +399,32 @@ def _delivery_id(event_id: str, at: str) -> str:
 def _iso_after(seconds: int) -> str:
     return (dt.datetime.now(timezone.utc) + dt.timedelta(seconds=seconds)).isoformat()
 
-def _reconstruct_event(delivery: NotificationDelivery) -> Optional[CheckEvent]:
-    return None
+def _sanitize_for_slack(text: str, event: CheckEvent) -> str:
+    """Reuse the project PrivacyPipeline for every externally delivered field."""
+    global _SANITIZER
+    if _SANITIZER is None:
+        try:
+            from app.services.privacy_pipeline import PrivacyPipeline
+            _SANITIZER = PrivacyPipeline()
+        except Exception:
+            _SANITIZER = False
 
-def _build_message(event: CheckEvent) -> Dict[str, Any]:
+    if _SANITIZER:
+        try:
+            redacted, _ = _SANITIZER.redact_text(text)
+            return redacted
+        except Exception:
+            pass
+
+    s = text
+    s = re.sub(r"password\s*[=:]\\s*[^\\s,;]+", "password=[PASSWORD]", s, flags=re.IGNORECASE)
+    s = re.sub(r"bearer\\s+[A-Za-z0-9\\-._~+/]{8,}=*", "bearer [TOKEN]", s, flags=re.IGNORECASE)
+    s = re.sub(r"\\bAKIA[0-9A-Z]{16}\\b", "[AWS_KEY]", s)
+    s = re.sub(r"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[EMAIL]", s)
+    s = re.sub(r"\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", "[IP]", s)
+    return s
+
+def _build_message(event: CheckEvent, edit: bool = False, original_ts: Optional[str] = None) -> tuple[str, list]:
     lines: List[str] = []
     lines.append(f"DejaVu Ops — {event.service} {event.check_state}")
     if event.pull_request:
@@ -329,8 +438,8 @@ def _build_message(event: CheckEvent) -> Dict[str, Any]:
         lines.append(f"Calculation: {event.calculation}")
     if event.suggested_setting and event.suggested_math:
         lines.append(f"Suggested {event.suggested_setting} → {event.suggested_math}")
-    if event.allocation:
-        lines.append(f"Allocation {event.allocation} connections · peak {event.peak_pods} pods")
+    if event.allocation is not None:
+        lines.append(f"Allocation {event.allocation} connections · peak {event.peak_pods or 0} pods")
     if event.incident_id:
         lines.append(f"Previous incident {event.incident_id}")
     if event.evidence_quote:
@@ -343,43 +452,85 @@ def _build_message(event: CheckEvent) -> Dict[str, Any]:
             lines.append(f"Offending text {event.offending_text}")
     if event.local_command:
         lines.append(f"Verify locally: {event.local_command}")
+
+    if edit:
+        lines.append("\n*[Edit]* result updated for the same pull request.")
+
+    lines = [_sanitize_for_slack(line, event) for line in lines]
     text = "\n".join(lines)
-    blocks = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+    text = _sanitize_for_slack(text, event)
+    context_text = _sanitize_for_slack(
+        f"DejaVu Ops notifications · {event.service}/{event.environment} · "
+        f"commit {event.commit_sha[:12]} · rule {event.rule_id} v{event.rule_version} · "
+        f"state {event.check_state}",
+        event,
+    )
+    blocks: list = [
+        {"type": "section", "text": {"type": "mrkdwn", "text": _sanitize_for_slack(text, event)}},
         {
             "type": "context",
             "elements": [
-                {"type": "mrkdwn", "text": f"DejaVu Ops notifications · {event.service}/{event.environment} · "
-                                           f"commit {event.commit_sha[:12]} · rule {event.rule_id} v{event.rule_version} · "
-                                           f"state {event.check_state}"}
+                {"type": "mrkdwn", "text": context_text}
             ]
         }
     ]
-    return {"text": text, "blocks": blocks}
+    return text, blocks
 
-def _send_slack(channel: str, message: Dict[str, Any]) -> str:
+async def _test_delivery(prefs: NotificationPreferences) -> dict:
+    """Send a test notification to the explicitly selected destination."""
     if not settings.SLACK_BOT_TOKEN:
-        raise RuntimeError("SLACK_BOT_TOKEN not configured")
-    client = WebClient(token=settings.SLACK_BOT_TOKEN)
-    response = client.chat_postMessage(
-        channel=channel,
-        text=message["text"],
-        blocks=message["blocks"],
+        return {"ok": False, "error": "SLACK_BOT_TOKEN not configured", "status": "unavailable"}
+
+    channel = prefs.test_destination or prefs.slack_channel or "guardrail"
+    text, blocks = _build_message(_test_event(prefs))
+
+    try:
+        client = WebClient(token=settings.SLACK_BOT_TOKEN)
+        response = await asyncio.to_thread(
+            client.chat_postMessage,
+            channel=channel,
+            text=text,
+            blocks=blocks,
+        )
+        ts = response.get("ts") or ""
+        return {"ok": True, "status": "sent", "channel": channel, "message_ts": ts, "text": text}
+    except Exception as exc:
+        return {"ok": False, "status": "failed", "error": f"{exc.__class__.__name__}: {exc}", "channel": channel}
+
+
+def _test_event(prefs: NotificationPreferences) -> CheckEvent:
+    event_id = _event_id(prefs.service, prefs.environment, "0" * 40, "test-notification", 1, "test")
+    return CheckEvent(
+        id="",
+        event_id=event_id,
+        service=prefs.service,
+        environment=prefs.environment,
+        commit_sha="0" * 40,
+        rule_id="test-notification",
+        rule_version=1,
+        check_state="test",
+        summary="This is a test notification from DejaVu Ops.",
+        calculation="N/A",
+        suggested_setting="N/A",
+        suggested_math="N/A",
+        allocation=None,
+        peak_pods=None,
+        incident_id=None,
+        evidence_quote=None,
+        offending_file=None,
+        offending_line=None,
+        offending_text=None,
+        local_command=None,
+        timestamp=_now_iso(),
     )
-    return response.get("ts") or ""
+
 
 def deliver(event: CheckEvent, channel: str, webhook: Optional[WebClient] = None) -> str:
-    message = _build_message(event)
-    if webhook is not None:
-        return _send_slack(channel, message)
-    return _send_slack(channel, message)
-
-def _sanitize_for_slack(text: str, event: CheckEvent) -> str:
-    s = text
-    s = re.sub(r"password[=:]\s*[^\s,;]+", "password=[REDACTED]", s, flags=re.IGNORECASE)
-    s = re.sub(r"DB_POOL_SIZE[=:]\s*\"[^\"]*\"", 'DB_POOL_SIZE="[REDACTED]"', s, flags=re.IGNORECASE)
-    s = re.sub(r"Bearer\s+[A-Za-z0-9\-._~+/]{8,}=*", "Bearer [TOKEN]", s, flags=re.IGNORECASE)
-    s = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "[AWS_KEY]", s)
-    s = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", s)
-    s = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[IP]", s)
-    return s
+    text, blocks = _build_message(event)
+    client = webhook or WebClient(token=settings.SLACK_BOT_TOKEN)
+    response = client.chat_postMessage(
+        channel=channel,
+        text=text,
+        blocks=blocks,
+    )
+    return response.get("ts") or ""

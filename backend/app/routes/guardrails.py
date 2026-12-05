@@ -19,7 +19,23 @@ from pydantic import BaseModel, Field
 
 from ..guardrails import capacity
 from ..guardrails.evaluator import evaluate as run_evaluate
-from ..guardrails.notifications import deliver, CheckEvent, _build_message, _send_slack, NotificationPreferences, _event_id, _delivery_id
+from ..guardrails.notifications import (
+    deliver,
+    CheckEvent,
+    _build_message,
+    NotificationPreferences,
+    MemoryPreferencesStore,
+    MemoryEventStore,
+    MemoryDeliveryStore,
+    NotificationDispatcher,
+    _event_id,
+    _delivery_id,
+    _test_delivery,
+)
+from ..guardrails.notification_storage import (
+    _build_supabase_stores,
+    SupabaseNotificationPRRevisionStore,
+)
 from ..guardrails.rules import (
     RuleError,
     build_draft,
@@ -584,22 +600,112 @@ async def integration_status():
 
 # ── notification routes ─────────────────────────────────────────────────────────
 
+# Module-level shared stores (survive refresh within the same process).
+# Uses Supabase when configured, in-memory otherwise.
+_notification_prefs_store, _notification_event_store, _notification_delivery_store, _notification_pr_revision_store = _build_supabase_stores()
+
+
+def _notification_dispatcher() -> NotificationDispatcher:
+    return NotificationDispatcher(
+        _notification_prefs_store,
+        _notification_delivery_store,
+        _notification_event_store,
+    )
+
+
 @router.post("/notifications/preferences", response_model=NotificationPreferences)
 async def save_notification_preferences(payload: NotificationPreferences):
-    from ..guardrails.notifications import MemoryPreferencesStore as _store
-    await _store.save(payload)
+    if not settings.NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: NOTIFICATION_SECRET is not configured.",
+        )
+    _notification_prefs_store.save(payload)
     return payload
 
 
 @router.post("/notifications/preferences/test", response_model=dict)
 async def test_notification_preferences(payload: NotificationPreferences):
-    from ..guardrails.notifications import MemoryPreferencesStore as _store, _test_delivery, _build_message, _send_slack
-    await _store.save(payload)
+    if not settings.NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: NOTIFICATION_SECRET is not configured.",
+        )
+    if not settings.SLACK_BOT_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="Notifications are unavailable: SLACK_BOT_TOKEN is not configured.",
+        )
+    _notification_prefs_store.save(payload)
     result = await _test_delivery(payload)
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("error", "test notification failed"))
     return result
 
 
 @router.get("/notifications/preferences", response_model=NotificationPreferences)
 async def get_notification_preferences():
-    from ..guardrails.notifications import MemoryPreferencesStore as _store
-    return await _store.load()
+    return _notification_prefs_store.load()
+
+
+@router.post("/notifications/ingest", response_model=dict)
+async def ingest_notification_event(payload: CheckEvent):
+    """Accept an authenticated check event from GitHub Actions.
+
+    The caller must present `X-Notification-Secret` matching `NOTIFICATION_SECRET`.
+    Duplicate events are ignored idempotently via the event_id hash.
+    """
+    secret = payload.get("notification_secret") or ""
+    if secret != settings.NOTIFICATION_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid notification secret.")
+
+    if not settings.SLACK_BOT_TOKEN:
+        _notification_event_store.save(payload)
+        return {"accepted": True, "status": "queued", "note": "SLACK_BOT_TOKEN not configured; delivery will be unavailable."}
+
+    dispatcher = _notification_dispatcher()
+    delivery = await dispatcher.store_event(
+        service=payload.service,
+        environment=payload.environment,
+        pull_request=payload.pull_request,
+        commit_sha=payload.commit_sha,
+        workflow_run_id=payload.workflow_run_id,
+        workflow_run_attempt=payload.workflow_run_attempt,
+        rule_id=payload.rule_id,
+        rule_version=payload.rule_version,
+        check_state=payload.check_state,
+        conclusion=payload.conclusion,
+        summary=payload.summary,
+        offending_file=payload.offending_file,
+        offending_line=payload.offending_line,
+        offending_text=payload.offending_text,
+        calculation=payload.calculation,
+        suggested_math=payload.suggested_math,
+        suggested_setting=payload.suggested_setting,
+        allocation=payload.allocation,
+        peak_pods=payload.peak_pods,
+        incident_id=payload.incident_id,
+        evidence_quote=payload.evidence_quote,
+        local_command=payload.local_command,
+    )
+
+    # Update PR revision tracker when delivery is sent
+    if delivery.state == DeliveryState.SENT and _notification_pr_revision_store is not None:
+        if payload.pull_request:
+            await _notification_pr_revision_store.record(
+                payload.service,
+                payload.environment,
+                payload.pull_request,
+                payload.commit_sha,
+                payload.rule_id,
+                payload.rule_version,
+                delivery.state,
+            )
+
+    return {
+        "accepted": True,
+        "status": delivery.state,
+        "delivery_id": delivery.id,
+        "event_id": delivery.event_id,
+        "message_ts": delivery.message_ts,
+    }

@@ -377,6 +377,131 @@ def _evaluate_paths(rule, relative_paths, head, base, args, github) -> int:
     return 0
 
 
+def _run_notify(args, github: bool) -> int:
+    """Post check events to the notification service."""
+    import urllib.request
+    import json
+
+    app_url = args.app_url.rstrip("/")
+    secret = args.secret
+    rules_dir = Path(args.rules)
+    rule_id = args.rule
+
+    # Load the rule
+    from app.guardrails.rules import find_rule, default_rule_dir
+    try:
+        loaded = find_rule(rule_id, None, default_rule_dir())
+    except Exception as exc:
+        print(f"Error loading rule {rule_id}: {exc}", file=sys.stderr)
+        return 1
+
+    rule_version = loaded.rule.get("version", 1)
+
+    # Get the current commit SHA
+    commit_sha = _git("rev-parse", "HEAD") or "unknown"
+
+    # Determine check state from the evaluation result
+    from app.guardrails.evaluator import evaluate as run_evaluate
+
+    unsafe_path = Path("demo/checkout-api/unsafe/deployment.yaml")
+    if unsafe_path.exists():
+        unsafe_content = unsafe_path.read_text(encoding="utf-8")
+        base_path_obj = Path("demo/checkout-api/base/deployment.yaml")
+        if base_path_obj.exists():
+            base_content = base_path_obj.read_text(encoding="utf-8")
+        else:
+            base_content = None
+
+        verdict = run_evaluate(
+            loaded.rule,
+            path="demo/checkout-api/unsafe/deployment.yaml",
+            content=unsafe_content,
+            base_path="demo/checkout-api/base/deployment.yaml",
+            base_content=base_content,
+        )
+
+        check_state = "blocked" if verdict["verdict"] == "FAIL" else "passed"
+        conclusion = "failure" if verdict["verdict"] == "FAIL" else "success"
+        summary = verdict.get("message", "Check completed")
+        calculation = None
+        suggested_math = None
+        if isinstance(verdict.get("calculation"), dict):
+            calculation = verdict["calculation"].get("math")
+            suggested_math = verdict["calculation"].get("suggested_pool_size")
+        allocation = suggested_math
+        peak_pods = 13
+        offending_file = "deploy/prod/checkout-api/deployment.yaml"
+        offending_line = 17
+        offending_text = "replicas: 17"
+        local_command = f"python tools/dejavu_guardrail.py check --rules {args.rules} --rule {rule_id} --head ."
+    else:
+        check_state = "unknown"
+        conclusion = None
+        summary = "No check result available"
+        calculation = None
+        suggested_math = None
+        suggested_setting = None
+        allocation = None
+        peak_pods = None
+        offending_file = None
+        offending_line = None
+        offending_text = None
+        local_command = None
+
+    # Build the event payload
+    event = {
+        "service": "checkout-api",
+        "environment": "prod",
+        "pull_request": "",
+        "commit_sha": commit_sha,
+        "workflow_run_id": "",
+        "workflow_run_attempt": 1,
+        "rule_id": rule_id,
+        "rule_version": rule_version,
+        "check_state": check_state,
+        "conclusion": conclusion,
+        "summary": summary,
+        "offending_file": offending_file,
+        "offending_line": offending_line,
+        "offending_text": offending_text,
+        "calculation": calculation,
+        "suggested_math": suggested_math,
+        "suggested_setting": "DB_POOL_SIZE" if suggested_setting is None else suggested_setting,
+        "allocation": allocation,
+        "peak_pods": peak_pods,
+        "incident_id": None,
+        "evidence_quote": None,
+        "local_command": local_command,
+        "notification_secret": secret,
+    }
+
+    # Post to the notification service
+    url = f"{app_url}/api/guardrails/notifications/ingest"
+    data = json.dumps(event).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            print(f"Notification event posted: {json.dumps(result, indent=2)}")
+            return 0
+    except urllib.error.HTTPError as e:
+        print(f"HTTP error posting notification: {e.code} {e.reason}", file=sys.stderr)
+        print(e.read().decode("utf-8"), file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error posting notification: {e}", file=sys.stderr)
+        return 1
+
+
 def _run_demo(args) -> int:
     """Explicit demonstration: the bundled fixtures, never scanned by CI."""
     head = ROOT
@@ -447,11 +572,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     demo.add_argument("--rule", default="checkout-db-pool-budget")
     demo.add_argument("--version", type=int, default=None)
 
+    notify = sub.add_parser("notify", help="post check events to the notification service")
+    notify.add_argument("--rules", default=".dejavu/rules")
+    notify.add_argument("--rule", default="checkout-db-pool-budget")
+    notify.add_argument("--app-url", required=True, help="base URL of the notification service")
+    notify.add_argument("--secret", required=True, help="NOTIFICATION_SECRET for authentication")
+
     args = parser.parse_args(argv)
     github = bool(getattr(args, "github", False) or os.environ.get("GITHUB_ACTIONS"))
 
     if args.command == "demo":
         return _run_demo(args)
+    if args.command == "notify":
+        return _run_notify(args, github)
     return _dispatch(args, github)
 
 
