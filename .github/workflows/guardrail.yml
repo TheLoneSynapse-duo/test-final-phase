@@ -46,7 +46,18 @@ jobs:
           git archive "origin/${{ github.base_ref }}" \
             .dejavu tools backend/app | tar -x -C .guardrail-base
 
-      - name: Evaluate the proposed deployment
+      # Bootstrap order matters: the checker and rules are taken from the base
+      # branch, so a base branch that predates rule-declared manifests would
+      # scan the demonstration fixtures instead of the deployment. Fail with the
+      # exact next step instead of producing a misleading verdict.
+      - name: Ensure the trusted checker supports rule-declared manifests
+        run: |
+          if ! grep -q "declares no manifest paths" .guardrail-base/tools/dejavu_guardrail.py; then
+            echo "::error title=Guardrail bootstrap required::The base branch checker predates rule-declared manifest paths. Merge the guardrail update (checker + adopted rule that lists manifests) first, then re-run this PR."
+            exit 1
+          fi
+
+      - name: Evaluate the manifests declared by the adopted rule
         run: |
           python .guardrail-base/tools/dejavu_guardrail.py check \
             --rules .guardrail-base/.dejavu/rules \

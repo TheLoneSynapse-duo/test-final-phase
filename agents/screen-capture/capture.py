@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """Screen capture agent.
 
-Captures the screen, redacts sensitive text locally, then posts the sanitised
-frame to ``POST /api/events/image``.
+The frame never leaves this machine. It is OCR'd and redacted locally, the
+masked image is kept local (not uploaded), and only the redacted text is posted
+to ``POST /api/events/text`` with ``source=screen``.
 
-Note on the request shape: that endpoint declares ``incident_id: UUID`` and
-``source: EventSource`` as bare scalars, so FastAPI binds them to the *query
-string* even for a multipart upload. Passing them as form fields leaves the
-required query parameter missing, which the API answers with 422. The redacted
-OCR text, by contrast, is a real ``Form`` field and rides in the multipart body
-so the backend can record it when Gemini Vision returns no events.
+If OCR fails, or redaction cannot complete safely, the capture is discarded and
+the reason is printed — nothing is uploaded and no model sees the raw screen.
 """
 import asyncio
 import os
@@ -21,10 +18,7 @@ import httpx
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'backend'))
 
 from app.services.screen_capture import ScreenCaptureAgent, KeystrokeTriggeredCapture
-from app.services.privacy_pipeline import PrivacyPipeline
-from app.services.gemini_service import GeminiService
-from app.services.embedding_service import EmbeddingService
-from app.services.event_pipeline import EventPipeline
+from app.services.privacy_pipeline import PrivacyPipeline, RedactionError
 from app.config import settings
 
 
@@ -49,8 +43,8 @@ def incidents_url() -> str:
     return f"{api_base_url()}/api/incidents/"
 
 
-def image_event_url() -> str:
-    return f"{api_base_url()}/api/events/image"
+def text_event_url() -> str:
+    return f"{api_base_url()}/api/events/text"
 
 
 async def resolve_incident_id(client: httpx.AsyncClient) -> Optional[str]:
@@ -93,39 +87,40 @@ async def resolve_incident_id(client: httpx.AsyncClient) -> Optional[str]:
     return None
 
 
-async def send_to_api(image_bytes: bytes, redacted_text: str = ""):
+async def send_redacted_text(redacted_text: str):
+    """Post only sanitized OCR text; the image bytes stay in this process."""
     global _active_incident_id
+
+    if not (redacted_text or "").strip():
+        print("Nothing to send: redaction produced no text.")
+        return
 
     async with httpx.AsyncClient() as client:
         incident_id = await resolve_incident_id(client)
         if not incident_id:
             return
 
-        files = {'image': ('capture.png', image_bytes, 'image/png')}
         params = {
             'incident_id': incident_id,
+            'content': redacted_text,
             'source': 'screen',
+            'actor': 'screen-ocr',
         }
-        data = {'redacted_text': redacted_text or ''}
 
         try:
-            # Generous timeout: the backend may fall back to OCR + Presidio +
-            # classification on this frame when Gemini Vision finds nothing.
             response = await client.post(
-                image_event_url(),
+                text_event_url(),
                 params=params,
-                data=data,
-                files=files,
                 timeout=60.0,
             )
         except Exception as e:
-            print(f"Failed to send to API: {e}")
+            print(f"Failed to send redacted screen text: {e}")
             return
 
         if response.status_code == 200:
             payload = response.json()
             print(
-                f"Sent capture to incident {incident_id}: "
+                f"Sent redacted screen text to incident {incident_id}: "
                 f"{len(payload.get('events', []))} event(s), "
                 f"{'prediction attached' if payload.get('prediction') else 'no prediction'}"
             )
@@ -134,7 +129,7 @@ async def send_to_api(image_bytes: bytes, redacted_text: str = ""):
         # A resolved or deleted incident should not wedge every later capture.
         _active_incident_id = None
         print(
-            f"API error {response.status_code} from {image_event_url()}: "
+            f"API error {response.status_code} from {text_event_url()}: "
             f"{response.text[:300]}"
         )
 
@@ -143,15 +138,20 @@ async def main():
     privacy = PrivacyPipeline()
 
     async def on_capture(image_bytes: bytes):
-        print("Processing screen capture...")
-        redacted_text, sanitized_image = privacy.process_screen_capture(image_bytes)
+        print("Processing screen capture locally (OCR + redaction)...")
+        try:
+            redacted_text, _masked_local_only = await asyncio.to_thread(
+                privacy.process_screen_capture, image_bytes
+            )
+        except RedactionError as exc:
+            print(f"Capture discarded: {exc}")
+            return
         print(f"Redacted text length: {len(redacted_text)}")
-        # Send the sanitised frame plus the locally redacted OCR text, which the
-        # backend records as an event when Gemini Vision returns an empty list.
-        await send_to_api(sanitized_image, redacted_text)
+        # Only the sanitized text is outbound; the frame is never uploaded.
+        await send_redacted_text(redacted_text)
 
     mode = os.environ.get('CAPTURE_MODE', 'interval')
-    print(f"Posting captures to {image_event_url()}")
+    print(f"Captures are processed locally; redacted text goes to {text_event_url()}")
 
     if mode == 'keystroke':
         agent = KeystrokeTriggeredCapture(

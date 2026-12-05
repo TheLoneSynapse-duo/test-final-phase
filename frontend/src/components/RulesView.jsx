@@ -57,6 +57,14 @@ function RuleCard({ rule, previous, selected, onSelect, onOpenDeployCheck }) {
             <div><dt>Resolved</dt><dd>{formatDate(rule.incident?.resolved_at)}</dd></div>
             <div><dt>Review</dt><dd>{(rule.review?.reviewed_by || []).join(', ') || 'not reviewed yet'}</dd></div>
             <div><dt>Written</dt><dd>{rule.source_path?.split(/[\\/]/).pop() || '—'}</dd></div>
+            <div>
+              <dt>Checks</dt>
+              <dd>
+                {(rule.manifests || []).length > 0
+                  ? rule.manifests.join(', ')
+                  : 'no manifest declared — the check cannot run'}
+              </dd>
+            </div>
           </dl>
 
           {rule.evidence?.quote ? (

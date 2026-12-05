@@ -83,6 +83,24 @@ def validate_rule(rule: dict) -> List[dict]:
     require(bool(target.get("deployment")), "target-deployment", "target.deployment is required")
     require(bool(target.get("container")), "target-container", "target.container is required")
 
+    manifests = rule.get("manifests")
+    require(
+        isinstance(manifests, list) and bool(manifests),
+        "manifests",
+        "manifests must list the repository paths this rule enforces "
+        "(e.g. deploy/prod/checkout-api/deployment.yaml); CI checks exactly those files",
+    )
+    if isinstance(manifests, list):
+        for entry in manifests:
+            ok = isinstance(entry, str) and bool(entry.strip()) and "\\" not in entry
+            ok = ok and not entry.startswith("/") and ".." not in Path(entry).parts
+            ok = ok and entry.lower().endswith((".yaml", ".yml"))
+            require(
+                ok,
+                "manifest-path",
+                f"manifest path {entry!r} must be a repository-relative .yaml/.yml path without '..'",
+            )
+
     allocation = rule.get("allocation") or {}
     connections = allocation.get("connections")
     require(
@@ -168,6 +186,7 @@ def summarise(loaded: LoadedRule) -> dict:
         "title": rule.get("title"),
         "class": rule.get("class"),
         "target": rule.get("target"),
+        "manifests": list(rule.get("manifests") or []),
         "allocation": rule.get("allocation", {}).get("connections"),
         "allocation_source": rule.get("allocation", {}).get("source"),
         "review": rule.get("review"),
@@ -198,6 +217,7 @@ def build_draft(
     pool_env_var: str = "DB_POOL_SIZE",
     assumptions: Optional[Iterable[str]] = None,
     title: Optional[str] = None,
+    manifests: Optional[Iterable[str]] = None,
 ) -> dict:
     """A draft rule generated from recorded incident evidence. Not CI-enforceable."""
     return {
@@ -222,6 +242,9 @@ def build_draft(
             "deployment": target.get("deployment"),
             "container": target.get("container"),
         },
+        "manifests": list(manifests or [
+            f"deploy/{target.get('namespace')}/{target.get('deployment')}/deployment.yaml"
+        ]),
         "allocation": {
             "connections": allocation_connections,
             "unit": "connections",

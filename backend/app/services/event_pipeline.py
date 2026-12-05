@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Optional
 from uuid import UUID
@@ -7,7 +8,7 @@ from ..services.gemini_service import GeminiService
 from ..services.incident_memory import IncidentMemory
 from ..services.cascade_prediction import CascadePredictionService
 from ..services.embedding_service import EmbeddingService
-from ..services.privacy_pipeline import PrivacyPipeline
+from ..services.privacy_pipeline import PrivacyPipeline, RedactionError
 from ..services.warning_system import WarningSystem
 from ..services.slack_listener import SlackListener
 from ..websocket.manager import ws_manager
@@ -163,86 +164,36 @@ class EventPipeline:
         source: EventSource = EventSource.SCREEN,
         actor: Optional[str] = None,
     ) -> dict:
+        """Screen frames are OCR'd and redacted locally; only text goes outbound.
+
+        No image bytes are sent to a model, and there is no image retry path: the
+        sanitized text is classified by the text pipeline, which is also what
+        gets embedded and persisted.
+        """
         try:
-            redacted_text, sanitized_image = self.privacy.process_screen_capture(image_data)
-            redacted_text = (redacted_text or "").strip()
+            redacted_text, _masked_local_only = await asyncio.to_thread(
+                self.privacy.process_screen_capture, image_data
+            )
+        except RedactionError as exc:
+            logger.warning("Screen capture rejected before any model call: %s", exc)
+            return {"events": [], "warnings": [], "co_responder": None, "error": str(exc)}
+        except Exception as exc:
+            logger.error("Image event processing failed: %s", exc, exc_info=True)
+            return {"events": [], "warnings": [], "co_responder": None,
+                    "error": "screen capture could not be processed safely"}
 
-            if not redacted_text and not sanitized_image:
-                logger.warning(
-                    "Screen capture produced nothing after local redaction; nothing is sent to the model"
-                )
-                return {"events": [], "warnings": [], "co_responder": None}
+        redacted_text = (redacted_text or "").strip()
+        if not redacted_text:
+            return {"events": [], "warnings": [], "co_responder": None,
+                    "error": "screen capture produced no readable text after local redaction"}
 
-            # Privacy: only locally redacted content leaves the machine. The raw
-            # upload is never retried through the model, and the redacted OCR text
-            # is always part of the outbound context.
-            if sanitized_image:
-                extractions = await self.gemini.extract_events_from_image(sanitized_image, redacted_text)
-            else:
-                extractions = await self.gemini.extract_events_from_text(redacted_text, source.value)
-
-            events = []
-            warnings = []
-            co_responder = None
-            for extraction in extractions:
-                event_actor = actor or extraction.actor or "system"
-
-                # Second redaction pass: what gets embedded and persisted must be
-                # clean even if the model echoed something it saw.
-                content = self._redact_extraction(extraction.content)
-                if not content:
-                    continue
-
-                event_data = {
-                    "incident_id": incident_id,
-                    "source": source.value,
-                    "actor": event_actor,
-                    "type": extraction.type.value,
-                    "content": content,
-                    "embedding": await self.embedding.get_embedding(extraction.content),
-                    "confidence": extraction.confidence,
-                    "references_prior_event": extraction.references_prior_event,
-                }
-
-                event = await self.memory.create_event(event_data)
-                events.append(event)
-
-                if event.type == EventType.ACTION:
-                    all_events = await self.memory.get_events(incident_id)
-                    warning = await self.warning_system.check_for_warnings(event, all_events)
-                    if warning:
-                        warnings.append(warning)
-                        await self._handle_warning(incident_id, warning)
-                        if warning.get("co_responder_triggered"):
-                            co_responder = warning.get("co_responder")
-                            await self._handle_co_responder(incident_id, co_responder)
-
-            all_events = await self.memory.get_events(incident_id)
-            if len(all_events) >= 2:
-                try:
-                    prediction = await self.prediction_service.generate_prediction(incident_id)
-                    if prediction and prediction.confidence >= 0.55:
-                        await self.prediction_service._store_and_broadcast(incident_id, prediction)
-                except Exception as e:
-                    logger.error(f"Prediction generation failed: {e}")
-
-            return {
-                "events": events,
-                "warnings": warnings,
-                "co_responder": co_responder,
-            }
-
-        except Exception as e:
-            logger.error(f"Image event processing failed: {e}", exc_info=True)
-            return {"events": [], "warnings": [], "co_responder": None}
-
-    def _redact_extraction(self, text: str) -> str:
-        try:
-            redacted, _ = self.privacy.redact_text(text or "")
-            return (redacted or "").strip()
-        except Exception:
-            logger.warning("Redaction of extracted screen content failed; dropping the text")
-            return ""
+        result = await self.process_text_event(
+            incident_id=incident_id,
+            content=redacted_text,
+            source=source,
+            actor=actor or "screen-ocr",
+        )
+        return {**result, "error": None}
 
     async def _handle_warning(self, incident_id: UUID, warning: dict):
         try:

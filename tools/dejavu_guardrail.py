@@ -1,13 +1,16 @@
 """Local guardrail checker — the same evaluator CI runs.
 
-    # check the working tree against the adopted rule and HEAD's version of the file
-    python tools/dejavu_guardrail.py check --rules .dejavu/rules --base origin/HEAD --head .
+    # check the manifests the adopted rule declares (the normal path)
+    python tools/dejavu_guardrail.py check --rules .dejavu/rules --rule checkout-db-pool-budget --base origin/HEAD --head .
 
-    # check one prepared fixture
+    # explicit path mode, for demonstrations and tests
     python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-        --path demo/checkout-api/unsafe/deployment.yaml --head .
+        --rule checkout-db-pool-budget --head . --path demo/checkout-api/unsafe/deployment.yaml
 
-Exit codes: 0 = PASS, 1 = FAIL (violation), 2 = NEEDS REVIEW / unusable rule.
+    # the bundled demonstration fixtures (unsafe must FAIL, corrected must PASS)
+    python tools/dejavu_guardrail.py demo --rules .dejavu/rules
+
+Exit codes: 0 = PASS, 1 = FAIL (violation), 2 = NEEDS REVIEW / unusable rule / missing manifest.
 """
 
 from __future__ import annotations
@@ -26,10 +29,12 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.guardrails import (  # noqa: E402
     ManifestError,
     RuleError,
+    cross_file_issues,
     evaluate,
     find_rule,
     local_command,
-    parse_documents,
+    missing_manifest_verdict,
+    parse_resources,
 )
 
 YAML_SUFFIXES = (".yaml", ".yml")
@@ -86,17 +91,13 @@ def _candidate_files(head: Path, patterns: List[str]) -> Iterable[str]:
 
 
 def _mentions_target(content: str, target: dict) -> bool:
-    """Skip files that are not about the rule's Deployment (keeps CI output focused)."""
+    """Skip files that are not about the rule's Deployment (keeps demo output focused)."""
     try:
-        documents, _ = parse_documents("probe", content)
+        documents, _hpas, _issues = parse_resources("probe", content)
     except ManifestError:
         # Unreadable files are only reported when their path names the service.
         return target["deployment"] in content
-    return any(
-        document.kind == "Deployment"
-        and document.name == target["deployment"]
-        for document in documents
-    )
+    return any(document.name == target["deployment"] for document in documents)
 
 
 def _print_verdict(verdict: dict, github: bool) -> None:
@@ -105,7 +106,10 @@ def _print_verdict(verdict: dict, github: bool) -> None:
     rule = verdict.get("rule") or {}
     evidence = verdict.get("evidence") or {}
 
+    target = rule.get("target") or {}
     _out(f"rule {rule.get('rule_id')} v{rule.get('version')} · allocation {rule.get('allocation')} connections")
+    if target:
+        _out(f"deployment: {target.get('namespace')}/{target.get('deployment')}/{target.get('container')}")
     _out(f"{verdict['verdict']}: {verdict['file']['path']}")
     if calc:
         _out(f"  calculation: {calc['math']}")
@@ -115,7 +119,7 @@ def _print_verdict(verdict: dict, github: bool) -> None:
         _out(f"  offending setting: {flagged['setting']} at line {flagged['line_number']}: {flagged['text']}")
     if evidence.get("quote"):
         _out(f"  source incident {evidence.get('incident_id')}: \"{evidence['quote'].strip()}\"")
-    if calc.get("suggestion"):
+    if calc.get("suggestion") and verdict["verdict"] == "FAIL":
         _out(f"  budget-compatible fix: {calc['suggestion']['setting']} -> {calc['suggested_math']}")
     for check in verdict.get("checks") or []:
         _out(f"  {check['code']}: {check['message']}")
@@ -153,6 +157,8 @@ def _summary_markdown(verdicts: List[dict], rule: dict) -> str:
         f"## DejaVu guardrail — `{rule['rule_id']}` v{rule['version']}",
         f"Allocation: **{rule['allocation']['connections']}** connections · incident `{rule['incident']['id']}`",
         "",
+        "Checked manifests: " + ", ".join(f"`{path}`" for path in rule.get("manifests") or []),
+        "",
         "| File | Verdict | Calculation |",
         "| --- | --- | --- |",
     ]
@@ -170,33 +176,41 @@ def _summary_markdown(verdicts: List[dict], rule: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate a Kubernetes Deployment against an adopted DejaVu capacity rule.")
-    sub = parser.add_subparsers(dest="command", required=True)
+def _declared_path_problems(rule: dict) -> List[dict]:
+    """The rule must name exactly which files CI checks."""
+    paths = rule.get("manifests") or []
+    problems: List[dict] = []
+    if not paths:
+        problems.append({
+            "code": "no-manifests",
+            "message": "the rule declares no manifest paths, so CI cannot know which file to check",
+        })
+    if len(set(paths)) != len(paths):
+        problems.append({
+            "code": "duplicate-manifest-path",
+            "message": f"the rule declares the same manifest more than once: {paths}",
+        })
+    for entry in paths:
+        invalid = (
+            not isinstance(entry, str)
+            or entry.startswith("/")
+            or ".." in Path(entry).parts
+            or not entry.lower().endswith(YAML_SUFFIXES)
+        )
+        if invalid:
+            problems.append({
+                "code": "invalid-manifest-path",
+                "message": f"declared manifest {entry!r} must be a repository-relative .yaml/.yml path",
+            })
+    return problems
 
-    check = sub.add_parser("check", help="evaluate proposed manifests")
-    check.add_argument("--rules", default=".dejavu/rules", help="rule directory (CI: from the base branch)")
-    check.add_argument("--rule", required=True, help="rule id")
-    check.add_argument("--version", type=int, default=None, help="rule version (default: newest)")
-    check.add_argument("--head", default=".", help="directory containing the proposed revision")
-    check.add_argument("--base", default=None, help="base revision: a directory or a git ref (e.g. origin/main)")
-    check.add_argument(
-        "--path",
-        action="append",
-        default=None,
-        help="glob(s) relative to --head; default: every YAML file under --head",
-    )
-    check.add_argument("--json", action="store_true", help="print the verdicts as JSON")
-    check.add_argument("--github", action="store_true", help="emit GitHub Actions annotations (auto in Actions)")
-    check.add_argument("--summary-file", default=os.environ.get("GITHUB_STEP_SUMMARY"))
-    args = parser.parse_args(argv)
 
-    github = args.github or bool(os.environ.get("GITHUB_ACTIONS"))
+def _dispatch(args, github: bool) -> int:
     head = Path(args.head).resolve()
     rules_dir = Path(args.rules)
     if not rules_dir.is_absolute():
         rules_dir = (Path.cwd() / rules_dir).resolve()
-    base = Path(args.base) if args.base and Path(args.base).exists() else (Path(args.base) if args.base else None)
+    base = Path(args.base) if args.base else None
 
     try:
         loaded = find_rule(args.rule, args.version, rules_dir)
@@ -205,15 +219,131 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     rule = loaded.rule
-    patterns = args.path or ["**/*.yaml", "**/*.yml"]
-    relative_paths = [p for p in _candidate_files(head, patterns) if _mentions_target(_read_head(head, p), rule["target"])]
 
-    if not relative_paths:
-        _out("::error title=DejaVu guardrail: service not found::"
-             f"no Deployment {rule['target']['deployment']!r} found in {head}" if github else
-             f"NO TARGET: no Deployment {rule['target']['deployment']!r} found under {head}")
+    if args.path:
+        # Explicit path mode (demonstrations, tests): the caller names the files.
+        patterns = list(args.path)
+        relative_paths = [
+            p for p in _candidate_files(head, patterns)
+            if _mentions_target(_read_head(head, p), rule["target"])
+        ]
+        if not relative_paths:
+            _out(
+                "::error title=DejaVu guardrail: service not found::"
+                f"no Deployment {rule['target']['deployment']!r} matched {patterns} under {head}"
+                if github else
+                f"NO TARGET: no Deployment {rule['target']['deployment']!r} matched {patterns} under {head}"
+            )
+            return 2
+        return _evaluate_paths(rule, relative_paths, head, base, args, github)
+
+    # Normal mode: exactly the manifests the trusted rule declares.
+    problems = _declared_path_problems(rule)
+    if problems:
+        verdict = evaluate(rule, path="(rule manifests)", content="", revision="rule")
+        verdict = {
+            **verdict,
+            "verdict": "NEEDS_REVIEW",
+            "message": "REVIEW REQUIRED — " + " ".join(p["message"] for p in problems),
+            "checks": problems,
+            "calculation": None,
+            "file": {"path": "(rule manifests)", "revision": None},
+        }
+        _print_verdict(verdict, github)
         return 2
 
+    relative_paths = list(rule["manifests"])
+    missing: List[dict] = []
+    contents: dict = {}
+    for relative in relative_paths:
+        target = head / relative
+        if not target.exists():
+            missing.append(missing_manifest_verdict(rule, relative))
+            continue
+        try:
+            contents[relative] = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            missing.append(missing_manifest_verdict(rule, relative, detail=(
+                f"the rule declares {relative}, but it could not be read ({exc.__class__.__name__}: {exc})"
+            )))
+
+    if missing:
+        for verdict in missing:
+            _print_verdict(verdict, github)
+        return 2
+
+    # Ambiguity that spans files: two definitions of one identity, or an HPA
+    # owning the replica count, is a review — not a verdict from one file.
+    manifests = []
+    for relative, content in contents.items():
+        try:
+            deployments, hpas, issues = parse_resources(relative, content)
+        except ManifestError as exc:
+            deployments, hpas, issues = [], [], [{"code": "unreadable-manifest", "message": str(exc), "path": relative}]
+        manifests.append({"path": relative, "deployments": deployments, "hpas": hpas, "issues": issues})
+
+    issues = cross_file_issues(rule, manifests)
+    for entry in manifests:
+        issues.extend(entry["issues"])
+
+    if issues:
+        verdict = {
+            "verdict": "NEEDS_REVIEW",
+            "message": "REVIEW REQUIRED — " + " ".join(issue["message"] for issue in issues),
+            "rule": {
+                "rule_id": rule.get("rule_id"),
+                "version": rule.get("version"),
+                "allocation": (rule.get("allocation") or {}).get("connections"),
+            },
+            "file": {"path": relative_paths[0], "revision": None},
+            "calculation": None,
+            "flagged": None,
+            "checks": issues,
+            "evidence": {
+                "incident_id": (rule.get("incident") or {}).get("id"),
+                "quote": (rule.get("evidence") or {}).get("quote"),
+            },
+            "assumptions": list(rule.get("assumptions") or []),
+            "local_command": local_command(rule),
+        }
+        _print_verdict(verdict, github)
+        return 2
+
+    # A declared manifest that holds something else (an HPA for another service,
+    # a ConfigMap) is fine; a set with no target Deployment at all is not.
+    target_paths = [p for p in relative_paths if _mentions_target(contents[p], rule["target"])]
+    if not target_paths:
+        verdict = {
+            "verdict": "NEEDS_REVIEW",
+            "message": "REVIEW REQUIRED — none of the rule's declared manifests contains the "
+                       f"Deployment {rule['target']['namespace']}/{rule['target']['deployment']}",
+            "rule": {
+                "rule_id": rule.get("rule_id"),
+                "version": rule.get("version"),
+                "allocation": (rule.get("allocation") or {}).get("connections"),
+            },
+            "file": {"path": relative_paths[0], "revision": None},
+            "calculation": None,
+            "flagged": None,
+            "checks": [{
+                "code": "no-deployment",
+                "message": "the declared files contain no Deployment named "
+                           f"{rule['target']['deployment']} in namespace {rule['target']['namespace']}",
+            }],
+            "evidence": {
+                "incident_id": (rule.get("incident") or {}).get("id"),
+                "quote": (rule.get("evidence") or {}).get("quote"),
+            },
+            "assumptions": list(rule.get("assumptions") or []),
+            "local_command": local_command(rule),
+        }
+        _print_verdict(verdict, github)
+        return 2
+
+    return _evaluate_paths(rule, target_paths, head, base, args, github)
+
+
+def _evaluate_paths(rule, relative_paths, head, base, args, github) -> int:
     verdicts = []
     for relative in relative_paths:
         base_content = _read_base(base, relative) if base else None
@@ -245,6 +375,84 @@ def main(argv: Optional[List[str]] = None) -> int:
     if "NEEDS_REVIEW" in verdict_names:
         return 2
     return 0
+
+
+def _run_demo(args) -> int:
+    """Explicit demonstration: the bundled fixtures, never scanned by CI."""
+    head = ROOT
+    rules_dir = Path(args.rules)
+    if not rules_dir.is_absolute():
+        rules_dir = (Path.cwd() / rules_dir).resolve()
+    try:
+        rule = find_rule(args.rule, args.version, rules_dir).rule
+    except RuleError as exc:
+        _out(f"RULE UNAVAILABLE: {exc}")
+        return 2
+
+    cases = [
+        ("unsafe rollout", "demo/checkout-api/unsafe/deployment.yaml", "FAIL"),
+        ("corrected rollout", "demo/checkout-api/fixed/deployment.yaml", "PASS"),
+    ]
+    verdicts = []
+    mismatches = []
+    for label, relative, expected in cases:
+        base_content = (head / "demo/checkout-api/base/deployment.yaml").read_text(encoding="utf-8")
+        verdict = evaluate(
+            rule,
+            path=relative,
+            content=(head / relative).read_text(encoding="utf-8"),
+            base_path="demo/checkout-api/base/deployment.yaml",
+            base_content=base_content,
+            revision=relative,
+        )
+        verdicts.append(verdict)
+        _out(f"[demo] {label}")
+        _print_verdict(verdict, github=False)
+        if verdict["verdict"] != expected:
+            mismatches.append(f"{relative}: expected {expected}, got {verdict['verdict']}")
+
+    _out("demonstration fixtures are not part of the CI manifest set: "
+         f"{', '.join(rule.get('manifests') or [])}")
+    if mismatches:
+        _out("DEMO MISMATCH: " + "; ".join(mismatches))
+        return 1
+    _out("DEMO OK: unsafe fails, corrected passes under rule "
+         f"{rule['rule_id']} v{rule['version']} and allocation {rule['allocation']['connections']}")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate a Kubernetes Deployment against an adopted DejaVu capacity rule.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    check = sub.add_parser("check", help="evaluate the rule's declared manifests")
+    check.add_argument("--rules", default=".dejavu/rules", help="rule directory (CI: from the base branch)")
+    check.add_argument("--rule", required=True, help="rule id")
+    check.add_argument("--version", type=int, default=None, help="rule version (default: newest)")
+    check.add_argument("--head", default=".", help="directory containing the proposed revision")
+    check.add_argument("--base", default=None, help="base revision: a directory or a git ref (e.g. origin/main)")
+    check.add_argument(
+        "--path",
+        action="append",
+        default=None,
+        help="explicit glob(s) relative to --head for demonstrations/tests; "
+             "default: the manifest paths declared by the rule",
+    )
+    check.add_argument("--json", action="store_true", help="print the verdicts as JSON")
+    check.add_argument("--github", action="store_true", help="emit GitHub Actions annotations (auto in Actions)")
+    check.add_argument("--summary-file", default=os.environ.get("GITHUB_STEP_SUMMARY"))
+
+    demo = sub.add_parser("demo", help="run the bundled demonstration fixtures")
+    demo.add_argument("--rules", default=".dejavu/rules")
+    demo.add_argument("--rule", default="checkout-db-pool-budget")
+    demo.add_argument("--version", type=int, default=None)
+
+    args = parser.parse_args(argv)
+    github = bool(getattr(args, "github", False) or os.environ.get("GITHUB_ACTIONS"))
+
+    if args.command == "demo":
+        return _run_demo(args)
+    return _dispatch(args, github)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,6 @@
 import asyncio
-import base64
 import google.generativeai as genai
 from typing import List, Dict, Optional, Any
-from PIL import Image
-from io import BytesIO
 import json
 import logging
 import re
@@ -116,29 +113,6 @@ class GeminiService:
         response = await asyncio.to_thread(self.text_model.generate_content, prompt)
         return (response.text or "").strip()
 
-    async def _complete_vision(self, prompt: str, image_bytes: bytes, declared_intent: str) -> str:
-        if self._use_lt:
-            b64 = base64.standard_b64encode(image_bytes).decode("ascii")
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{b64}"},
-                        },
-                    ],
-                }
-            ]
-            return await self._lt_chat(messages, settings.GEMINI_VISION_MODEL, declared_intent)
-
-        def _run():
-            image = Image.open(BytesIO(image_bytes))
-            return self.vision_model.generate_content([prompt, image]).text
-
-        return (await asyncio.to_thread(_run) or "").strip()
-
     async def extract_events_from_text(self, text: str, source: str = "slack") -> List[GeminiExtraction]:
         prompt = (
             'You are an incident response analysis AI. Analyze this message from an incident response Slack channel and extract structured events.\n\n'
@@ -167,41 +141,6 @@ class GeminiService:
             else:
                 logger.error(f"Gemini text extraction failed: {e}")
             return self._fallback_extract(text)
-
-    async def extract_events_from_image(self, image_bytes: bytes, context: str = "") -> List[GeminiExtraction]:
-        prompt = f"""You are an incident response analysis AI. Analyze this terminal screenshot or monitoring dashboard image and extract observable events.
-
-{f"Context: {context}" if context else ""}
-
-Extract everything you can see:
-- Error messages, stack traces, exception types
-- System commands that were run and their output
-- Metrics, percentages, thresholds being breached
-- Status indicators (healthy/unhealthy/degraded)
-- Resource utilization (CPU, memory, connections, disk)
-- Any alerts or warnings visible
-
-For each observation, return:
-- type: "observation" for what you see, "action" if a command was clearly run
-- actor: "system" or infer from context
-- content: detailed technical description of what you observe
-- confidence: 0.0-1.0
-
-Return a JSON array. Be thorough - extract every piece of useful information visible.
-Return ONLY the JSON array, no markdown fences."""
-
-        try:
-            response_text = await self._complete_vision(prompt, image_bytes, "data_access")
-            return self._parse_extractions(response_text)
-        except LobsterTrapDenied as e:
-            logger.warning("Lobster Trap blocked image extraction: %s", e.metadata)
-            return []
-        except Exception as e:
-            if self._is_quota_or_billing_error(e):
-                self._log_quota_warning_once(e)
-            else:
-                logger.error(f"Gemini image extraction failed: {e}")
-            return []
 
     async def generate_warning(
         self,
