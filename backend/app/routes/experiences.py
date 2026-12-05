@@ -271,6 +271,19 @@ async def create_draft_rule_from_experience(
 
     adopted, _ = load_rules(default_rule_dir())
     drafts, _ = load_rules(default_draft_dir())
+    # Extend the adopted rule for this exact target. Its ID can differ from the
+    # service-derived candidate (checkout-db-pool-budget vs checkout-api-...).
+    matching_ids = {
+        item.rule["rule_id"] for item in adopted
+        if item.rule.get("class") == "k8s-deployment-db-pool"
+        and item.rule.get("target") == {
+            "namespace": target_namespace, "deployment": target_service, "container": target_service,
+        }
+    }
+    if len(matching_ids) > 1:
+        raise HTTPException(status_code=409, detail="Multiple capacity rules target this service. Select the rule to extend before drafting.")
+    if matching_ids:
+        draft.rule_id = matching_ids.pop()
     draft.rule_version = max(
         (item.rule["version"] for item in adopted + drafts if item.rule.get("rule_id") == draft.rule_id),
         default=0,

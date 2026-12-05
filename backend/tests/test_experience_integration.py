@@ -111,6 +111,17 @@ def test_draft_is_saved_readable_versioned_and_cannot_be_adopted_without_allocat
     assert adopted.status_code == 200, adopted.text
 
 
+def test_experience_draft_extends_the_existing_target_rule_id(client, monkeypatch):
+    monkeypatch.setenv("DEJAVU_RULE_DIR", str(ROOT / ".dejavu/rules"))
+    item = next(item for item in client.get("/api/experiences").json() if item["mistake_category"] == "database_connections")
+    response = client.post(f"/api/experiences/{item['id']}/draft-rule", json={})
+    assert response.status_code == 200
+    rule = response.json()["draft_rule"]
+    assert rule["rule_id"] == "checkout-db-pool-budget"
+    assert rule["version"] == 3
+    assert rule["incident"]["id"] == item["id"]
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_exports_redact_every_nested_text_field(client, fallback):
     data = copy.deepcopy(DEMO_EXPERIENCES[0])
