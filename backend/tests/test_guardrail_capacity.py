@@ -31,6 +31,7 @@ def rule(**overrides):
             "quote": "17 pods offered 255 connections against the 160 reserved for checkout.",
         },
         "target": {"namespace": "prod", "deployment": "checkout-api", "container": "checkout-api"},
+        "manifests": ["deploy/prod/checkout-api/deployment.yaml"],
         "allocation": {"connections": 160, "source": "capacity review 2026-03-10"},
         "model": {"class": "k8s-deployment-db-pool", "pool_env_var": "DB_POOL_SIZE"},
         "assumptions": ["one pool per pod"],

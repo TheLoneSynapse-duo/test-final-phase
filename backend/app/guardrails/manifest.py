@@ -20,6 +20,7 @@ import yaml
 
 SUPPORTED_API_VERSION = "apps/v1"
 SUPPORTED_KIND = "Deployment"
+SUPPORTED_HPA_KIND = "HorizontalPodAutoscaler"
 HELM_MARKERS = ("{{", "{%")
 
 # A `- name: X` entry in an env list, and the fields that may follow it.
@@ -87,6 +88,20 @@ class ContainerConfig:
     name: str
     env: Dict[str, EnvValue] = field(default_factory=dict)
     duplicate_env: List[str] = field(default_factory=list)
+
+
+@dataclass
+class HpaDocument:
+    """A HorizontalPodAutoscaler that may own the target Deployment's replica count."""
+
+    path: str
+    name: str
+    namespace: Optional[str]
+    target_kind: str
+    target_name: str
+    target_namespace: Optional[str]
+    min_replicas: Optional[int]
+    max_replicas: Optional[int]
 
 
 @dataclass
@@ -229,9 +244,18 @@ def _env_entries(lines: List[str], container: str, container_env: List[dict]) ->
 
 
 def parse_documents(path: str, text: str) -> Tuple[List[DeploymentDocument], List[dict]]:
-    """Parse one YAML file into Deployment documents plus non-fatal issues."""
+    """Deployments only (kept for callers that do not care about autoscalers)."""
+    deployments, _hpas, issues = parse_resources(path, text)
+    return deployments, issues
+
+
+def parse_resources(
+    path: str, text: str
+) -> Tuple[List[DeploymentDocument], List[HpaDocument], List[dict]]:
+    """Parse one YAML file into Deployments, HPAs and non-fatal issues."""
     issues: List[dict] = []
     deployments: List[DeploymentDocument] = []
+    hpas: List[HpaDocument] = []
     lines = text.splitlines()
 
     if "{{" in text or "{%" in text:
@@ -258,10 +282,18 @@ def parse_documents(path: str, text: str) -> Tuple[List[DeploymentDocument], Lis
                 "message": f"{path} has no `kind`; it is not a Kubernetes resource",
             })
             continue
+        if kind == SUPPORTED_HPA_KIND:
+            hpa = _parse_hpa(path, document)
+            if isinstance(hpa, dict):
+                issues.append(hpa)
+            elif hpa is not None:
+                hpas.append(hpa)
+            continue
         if kind != SUPPORTED_KIND:
             issues.append({
                 "code": "unsupported-kind",
-                "message": f"{path} declares kind {kind}; the guardrail only evaluates Deployments",
+                "message": f"{path} declares kind {kind}; the guardrail only evaluates Deployments "
+                           "and needs HorizontalPodAutoscalers to be visible",
             })
             continue
 
@@ -321,7 +353,43 @@ def parse_documents(path: str, text: str) -> Tuple[List[DeploymentDocument], Lis
             containers=containers,
         ))
 
-    return deployments, issues
+    return deployments, hpas, issues
+
+
+def _parse_hpa(path: str, document: dict):
+    """Read the scale target of an HPA; unreadable HPAs become an issue, not a crash."""
+    metadata = document.get("metadata") or {}
+    spec = document.get("spec") or {}
+    if not isinstance(metadata, dict) or not isinstance(spec, dict):
+        return {"code": "invalid-hpa", "message": f"{path} has an unreadable HPA metadata/spec block"}
+
+    api_version = str(document.get("apiVersion") or "")
+    if not api_version.startswith("autoscaling/"):
+        return {
+            "code": "invalid-hpa",
+            "message": f"{path} declares kind HorizontalPodAutoscaler with apiVersion {api_version or '(none)'}",
+        }
+
+    target = spec.get("scaleTargetRef") or {}
+    if not isinstance(target, dict) or not target.get("name"):
+        return {
+            "code": "invalid-hpa",
+            "message": f"{path} HPA has no spec.scaleTargetRef.name, so it cannot be tied to a Deployment",
+        }
+
+    namespace = metadata.get("namespace")
+    target_namespace = target.get("namespace")
+
+    return HpaDocument(
+        path=path,
+        name=str(metadata.get("name") or ""),
+        namespace=str(namespace) if namespace else None,
+        target_kind=str(target.get("kind") or "Deployment"),
+        target_name=str(target.get("name")),
+        target_namespace=str(target_namespace) if target_namespace else None,
+        min_replicas=spec.get("minReplicas") if isinstance(spec.get("minReplicas"), int) else None,
+        max_replicas=spec.get("maxReplicas") if isinstance(spec.get("maxReplicas"), int) else None,
+    )
 
 
 def looks_like_helm_chart(path: str, text: str) -> bool:

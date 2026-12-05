@@ -115,21 +115,42 @@ never shows a fabricated green check.
 ## Local CLI (same evaluator as the API)
 
 ```bash
-# the failure
+# the normal path (and what CI runs): the rule's declared manifests only
 python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget \
-  --head demo/checkout-api/unsafe --path deployment.yaml \
-  --base demo/checkout-api/base
-# → FAIL 17 × 15 = 255 > 160, over by 95 · line 28 · suggest DB_POOL_SIZE: "9"
-# exit code 1
+  --rule checkout-db-pool-budget --head .
+# → PASS deploy/prod/checkout-api/deployment.yaml 17 × 9 = 153 <= 160 · exit 0
 
-# the correction, same rule and allocation
-python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget \
-  --head demo/checkout-api/fixed --path deployment.yaml \
-  --base demo/checkout-api/base
-# → PASS 17 × 9 = 153 <= 160, passes with 7 spare · exit code 0
+# the bundled demonstration: unsafe must FAIL, corrected must PASS
+python tools/dejavu_guardrail.py demo --rules .dejavu/rules
+# → FAIL 17 × 15 = 255 > 160, over by 95 · DB_POOL_SIZE line 28 · suggest "9"
+# → PASS 17 × 9 = 153 <= 160, passes with 7 spare, allocation still 160
 ```
+
+`--path <glob>` still exists for pointing a single demonstration or test at an
+explicit file. It is never used by CI: the workflow reads the `manifests` array
+from the trusted rule, so a pull request cannot redirect the check.
+
+### Which files are checked, and what counts as ambiguity
+
+The adopted rule lists repository-relative `.yaml`/`.yml` paths in `manifests`.
+That list is the entire scope of the check.
+
+| Situation | Verdict |
+| --- | --- |
+| A declared manifest is missing, deleted, renamed, unreadable, duplicated, absolute or contains `..` | **REVIEW REQUIRED**, failing exit code (`missing-manifest` / `invalid-manifest-path`) |
+| The rule declares no manifests | **CHECK UNAVAILABLE** — CI cannot know what to check |
+| Two documents in one file define the same namespace/name | **REVIEW REQUIRED** (`duplicate-target`) — one of them is unreviewed |
+| Two declared files define the same namespace/name | **REVIEW REQUIRED** (`duplicate-target`) — which one applies is ambiguous |
+| `metadata.namespace` is missing | **REVIEW REQUIRED** (`missing-namespace`) |
+| The target container does not exist exactly | **REVIEW REQUIRED** (`missing-container`) — no single-container shortcut |
+| A `HorizontalPodAutoscaler` in the target namespace (or without a namespace) targets the Deployment | **REVIEW REQUIRED** (`autoscaled-capacity`) — `replicas + surge` does not describe the peak |
+| An HPA targets a different Deployment | Ignored; the verdict is unchanged |
+| The declared files contain no target Deployment at all | **REVIEW REQUIRED** (`no-deployment`) |
+
+Bootstrap order: the workflow runs the checker **and rules** from the base
+branch. Until the update is merged, the base checker predates rule-declared
+manifests, so the workflow stops first with a single actionable error asking for
+that merge rather than issuing a verdict from a stale scan.
 
 Exit codes: `0` PASS, `1` FAIL, `2` NEEDS REVIEW / unusable rule. With
 `--github` (or in Actions) the failure is emitted as a file/line annotation and
@@ -154,8 +175,9 @@ Make the check required:
    deleting the setting.
 
 **Unverified hosted step:** the workflow is committed but has not been executed
-on GitHub from this machine (no push was performed). The CLI it calls is
-verified locally against the same fixtures.
+on GitHub from this machine (no push or remote command was performed). The CLI
+it calls is verified locally against the same fixtures, including the
+base-checker bootstrap guard.
 
 ## Demonstration script (two minutes)
 
@@ -165,7 +187,7 @@ presents it. The three demonstration cases are labelled demo data in the UI:
 
 | Time | Action | What the judge sees |
 | --- | --- | --- |
-| 0:00 | Open `http://127.0.0.1:3000` | **Deploy check** with `checkout-api` · `prod` · rule `v1` · a configuration revision, the **Blocked** verdict and the calculation |
+| 0:00 | Open `http://127.0.0.1:3000` | **Deploy check** with `checkout-api` · `prod` · the newest adopted rule (`v2`) · a configuration revision, the **Blocked** verdict and the calculation |
 | 0:10 | Point at the left panel | Incident title and date, the recorded rollout evidence (`13 replicas + maxSurge 4, DB_POOL_SIZE=15` → 255 connections), the 160-connection allocation and its source, rule v1 **reviewed**, working **Read incident** / **Open in Incidents** links |
 | 0:25 | Point at the right panel | `17 × 15 = 255 > 160, over by 95`, offending `value: "15"` on line 21, **Fits this allocation: DB_POOL_SIZE "9"** → `17 × 9 = 153 <= 160, passes with 7 spare`, assumptions and the copyable CLI command |
 | 0:40 | Press **Preview suggested fix** | The editor's line 21 changes to `value: "9"` and the *same* evaluator re-runs: **Passed**, allocation still 160. **Keep correction** keeps it; **Discard** restores the original and re-checks |

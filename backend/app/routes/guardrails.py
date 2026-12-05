@@ -103,6 +103,7 @@ class DraftRequest(BaseModel):
     rule_id: Optional[str] = None
     title: Optional[str] = None
     evidence_quote: Optional[str] = None
+    manifests: Optional[List[str]] = None
 
 
 class AdoptRequest(BaseModel):
@@ -237,6 +238,9 @@ async def _make_draft(payload: DraftRequest) -> tuple[dict, dict]:
     evidence_quote = sanitize_report(quote)
 
     base_id = payload.rule_id or f"{payload.deployment}-db-pool-budget"
+    manifests = payload.manifests or [
+        f"deploy/{payload.namespace}/{payload.deployment}/deployment.yaml"
+    ]
     adopted, _ = load_rules(default_rule_dir())
     drafts, _ = load_rules(default_draft_dir())
 
@@ -257,6 +261,8 @@ async def _make_draft(payload: DraftRequest) -> tuple[dict, dict]:
         ):
             continue
         if ((existing.get("evidence") or {}).get("quote") or "").strip() != evidence_quote.strip():
+            continue
+        if list(existing.get("manifests") or []) != list(manifests):
             continue
         reusable = existing
         break
@@ -288,6 +294,7 @@ async def _make_draft(payload: DraftRequest) -> tuple[dict, dict]:
         or "unresolved: record the service's reserved connection allocation before adoption",
         pool_env_var=payload.pool_env_var,
         title=payload.title,
+        manifests=manifests,
     )
 
     if reusable:

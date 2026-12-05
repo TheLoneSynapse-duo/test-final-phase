@@ -94,15 +94,15 @@ curl -sf "http://127.0.0.1:8000/openapi.json" | grep -q openapi && echo "OK open
 One failure class is enforced end to end: **database pool demand exceeding a service's verified allocation during a Kubernetes rollout.** The app has three destinations — **Deploy check** (opens first), **Incidents** (the war room) and **Rules** (adopted rules, drafts, version history).
 
 ```bash
-# failure: 17 peak pods × 15 = 255 against a 160-connection allocation
+# CI path: only the manifests the adopted rule declares
 python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget --head demo/checkout-api/unsafe --path deployment.yaml
-# exit 1, flags DB_POOL_SIZE on line 28, suggests "9" (17 × 9 = 153)
+  --rule checkout-db-pool-budget --head .
+# exit 0, PASS deploy/prod/checkout-api/deployment.yaml 17 × 9 = 153 <= 160
 
-# correction under the same rule and allocation
-python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget --head demo/checkout-api/fixed --path deployment.yaml
-# exit 0, PASS 17 × 9 = 153 <= 160
+# demonstration fixtures (unsafe must FAIL, corrected must PASS)
+python tools/dejavu_guardrail.py demo --rules .dejavu/rules
+# failing case: exit 1, flags DB_POOL_SIZE on line 28, suggests "9" (17 × 9 = 153)
+# corrected case: exit 0, PASS 17 × 9 = 153 <= 160, allocation unchanged
 ```
 
 | Claim | Evidence |
@@ -111,7 +111,10 @@ python tools/dejavu_guardrail.py check --rules .dejavu/rules \
 | Honest capacity model | `backend/app/guardrails/capacity.py` (integer and percentage surge with Kubernetes rounding, default 25%, `Recreate`, explicit assumptions) |
 | Rules are versioned, traceable and reviewed | `.dejavu/rules/*.json`, `backend/app/guardrails/rules.py`; a draft or unreviewed rule can never produce PASS/FAIL |
 | No implicit default budget | `POST /api/guardrails/evaluate` requires `rule_id`; a missing rule returns NEEDS_REVIEW |
-| Real pull-request enforcement | `.github/workflows/guardrail.yml` runs the base branch's checker and rules with `contents: read` and annotates file/line |
+| The right files are checked | the adopted rule declares its `manifests`; the CLI and workflow check exactly those paths, and a deleted/renamed/duplicated/unreadable manifest fails as **REVIEW REQUIRED** instead of producing a PASS from a neighbouring file |
+| Real pull-request enforcement | `.github/workflows/guardrail.yml` runs the base branch's checker and rules with `contents: read` and annotates file/line; if the base checker predates rule-declared manifests it fails with the one-line bootstrap instruction instead of a misleading verdict |
+| No false PASS from ambiguity | `backend/app/guardrails/evaluator.py` rejects duplicate target identities (in one file or across declared files), a missing namespace, a non-matching container, and an HPA that owns the target's replica count |
+| Screen context is text-only outbound | `backend/app/services/privacy_pipeline.py` OCRs and redacts in-process; `POST /api/events/image` and `EventPipeline.process_image_event` classify the redacted text, and the Gemini service no longer has an image entry point |
 | Failure is actionable | verdict carries the arithmetic, offending line, incident quote, a fitting pool size and a copyable local command |
 | Stale UI results are impossible | the verdict is bound to the evaluated input hash and rule version; edits flip it to **CHECK REQUIRED** and late responses are discarded |
 | Six explicit check states | `frontend/src/components/GuardrailCheck.jsx` (`CHECK_STATES`): required, checking, passed, blocked, review, unavailable — each with icon and plain-language explanation |
@@ -128,7 +131,7 @@ Setup, branch-protection steps and the two-minute demo: **[`docs/GUARDRAIL.md`](
 - **Technical depth:** Clear separation of pipeline, memory, warnings, predictions, and transport; optional DPI proxy shows security awareness.
 - **Completeness:** UI + API + agents + Docker + migrations + judge docs.
 - **Impact:** Targets real on-call pain (fragmented context, late detection, post-mortem drag).
-- **Honesty:** 54 backend tests cover the guardrail math, review paths, draft reuse, embeddings, screenshot privacy and outcome classification; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
+- **Honesty:** 75 backend tests cover the guardrail math, declared-manifest selection, ambiguity/HPA review paths, draft reuse, embeddings, the real redactor against synthetic credentials, and the text-only screen path; external services (Supabase, Gemini) are still required for live war-room behaviour, and the guardrail marks anything unresolved as REVIEW REQUIRED instead of guessing.
 
 ---
 

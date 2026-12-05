@@ -31,18 +31,26 @@ verdict      = PASS when demand ≤ the allocation reserved for this service
 
 The proposed revision is read as structured Kubernetes YAML (env entries, `maxSurge`, replicas, namespace/deployment/container), never as free text. Anything the checker cannot establish — a missing allocation, a draft or unreviewed rule, a `valueFrom` pool size, duplicate keys, an unrendered Helm template, the wrong service — becomes **REVIEW REQUIRED**, never an invented number.
 
-- Rules live in `.dejavu/rules/<rule-id>.v<version>.json` (incident id, evidence quote, target, allocation, assumptions, review metadata) and are the only authority for CI.
+- Rules live in `.dejavu/rules/<rule-id>.v<version>.json` (incident id, evidence quote, target, allocation, assumptions, `manifests`, review metadata) and are the only authority for CI.
+- CI checks **exactly** the files the adopted rule lists in `manifests`, never a directory scan. A declared manifest that is missing, deleted, renamed or unreadable is **REVIEW REQUIRED** with a failing exit code, as is a set of documents that defines the target twice, omits the namespace, names a different container, or includes a `HorizontalPodAutoscaler` that owns the replica count (the fixed-replica formula no longer describes that rollout).
 - `tools/dejavu_guardrail.py` runs the same evaluator locally; `.github/workflows/guardrail.yml` runs it on pull requests using the checker and rules from the **base branch**, with `contents: read` permissions, and annotates the offending file/line.
 - The UI drafts a rule from recorded incident evidence, records the review, re-runs the check under the adopted version, and marks any result **CHECK REQUIRED** as soon as the configuration or rule changes (older in-flight responses are discarded). Drafts persist in `.dejavu/drafts/` across a refresh, so a review started in one sitting can be adopted in the next.
 - Six explicit check states — **Check required**, **Checking**, **Passed**, **Blocked**, **Review required**, **Check unavailable** — are shown with an icon and plain-language explanation; the GitHub status line reports the real remote/workflow/check-run state and says `not connected` when no token is configured.
 
-Quick check with the bundled fixtures:
+Check the deployment the rule declares, then run the demonstration fixtures:
 
 ```bash
+# the normal path: the rule's own manifests (this is what CI runs)
 python tools/dejavu_guardrail.py check --rules .dejavu/rules \
-  --rule checkout-db-pool-budget --head demo/checkout-api/unsafe --path deployment.yaml
+  --rule checkout-db-pool-budget --head .
+# PASS deploy/prod/checkout-api/deployment.yaml · 17 × 9 = 153 <= 160
+
+# the bundled demonstration (unsafe must FAIL, corrected must PASS)
+python tools/dejavu_guardrail.py demo --rules .dejavu/rules
 # FAIL 17 × 15 = 255 > 160, over by 95 · DB_POOL_SIZE on line 28 · suggest "9"
 ```
+
+`--path <glob>` remains available to point the evaluator at a specific file for a demonstration or a test; CI never uses it.
 
 Setup, the rule schema, branch-protection steps, the two-minute demonstration and the exact verification run are in **[`docs/GUARDRAIL.md`](docs/GUARDRAIL.md)**.
 
@@ -111,8 +119,9 @@ Setup, the rule schema, branch-protection steps, the two-minute demonstration an
 | OCR extracted text (pre-redaction) | No |
 | Credentials, API keys | No |
 | Customer PII | No |
-| Redacted/sanitized image | Yes (Gemini only) |
-| Raw screenshot when redaction yields nothing | No — the capture is dropped instead of retried |
+| Screenshot pixels (incl. a locally masked copy) | No — the frame is OCR'd and masked in-process, then discarded |
+| Redacted OCR text | Yes (Gemini text model only) |
+| Raw screenshot when OCR or redaction fails | No — the capture is dropped with a clear error instead of retried |
 | Slack messages | Yes (Gemini, per Slack agreements) |
 
 ## Quick Start

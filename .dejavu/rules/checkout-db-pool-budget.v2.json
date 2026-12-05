@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "rule_id": "checkout-db-pool-budget",
+  "version": 2,
+  "status": "active",
+  "class": "k8s-deployment-db-pool",
+  "title": "Checkout API database pool budget",
+  "incident": {
+    "id": "INC-2026-03-14-CHECKOUT-POOL",
+    "title": "Checkout API 500s — database pool saturation during rollout",
+    "resolved_at": "2026-03-14T14:48:00Z",
+    "url": ".dejavu/fixtures/incident-checkout-pool-2026-03.json"
+  },
+  "evidence": {
+    "reference": "INC-2026-03-14-CHECKOUT-POOL/event-checkout-pool-rollout",
+    "quote": "Rollout scaled checkout-api to 13 replicas with maxSurge 4 and DB_POOL_SIZE=15, so 17 pods offered 255 connections against the 160 reserved for checkout on postgres-primary."
+  },
+  "target": {
+    "namespace": "prod",
+    "deployment": "checkout-api",
+    "container": "checkout-api"
+  },
+  "manifests": [
+    "deploy/prod/checkout-api/deployment.yaml"
+  ],
+  "allocation": {
+    "connections": 160,
+    "unit": "connections",
+    "source": "160 of postgres-primary max_connections reserved for the checkout service (capacity review, 2026-03-10)"
+  },
+  "model": {
+    "class": "k8s-deployment-db-pool",
+    "pool_env_var": "DB_POOL_SIZE",
+    "count_surge_pods": true
+  },
+  "assumptions": [
+    "checkout-api runs one process per pod, so one pool per pod.",
+    "No pgbouncer or pool overflow in front of postgres-primary for this service.",
+    "The 160-connection reservation is unchanged until a new capacity review."
+  ],
+  "review": {
+    "status": "reviewed",
+    "reviewed_by": [
+      "@riyad-sre",
+      "@anika-platform"
+    ],
+    "reviewed_at": "2026-03-20T10:05:00Z",
+    "pull_request": "deploy/prod/checkout-api#1"
+  }
+}

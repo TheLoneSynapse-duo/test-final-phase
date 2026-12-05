@@ -93,41 +93,37 @@ async def create_image_event(
     actor: Optional[str] = None,
     redacted_text: Optional[str] = Form(None),
 ):
+    """Accept a screen frame, but never use its pixels as model context.
+
+    The frame is OCR'd and redacted here (the local capture agent already did the
+    same before uploading). Only sanitized text is classified, embedded and
+    stored; the image bytes are discarded after local processing.
+    """
     image_data = await image.read()
 
-    result = await pipeline.process_image_event(
-        incident_id=incident_id,
-        image_data=image_data,
-        source=source,
-        actor=actor,
-    )
-
-    events = list(result.get("events") or [])
-    prediction = result.get("prediction", None)
-
-    # Vision (Gemini) can come back empty, e.g. when the model is unavailable or
-    # the frame holds no extractable events. The local capture agent already
-    # OCR'd and redacted the screen, so that text is a real observation: prefer
-    # it, and only OCR here when the client sent none.
-    if not events:
-        ocr_text = (redacted_text or "").strip()
-        if not ocr_text:
-            try:
-                ocr_text, _ = await asyncio.to_thread(
-                    pipeline.privacy.process_screen_capture, image_data
-                )
-                ocr_text = (ocr_text or "").strip()
-            except Exception:
-                logger.exception("Local OCR failed for uploaded screen frame")
-                ocr_text = ""
-
-        if ocr_text:
-            events = await _ingest_screen_text(
-                incident_id=incident_id,
-                text=ocr_text,
-                source=source,
-                actor=actor,
+    text = (redacted_text or "").strip()
+    if text:
+        try:
+            text, _ = await asyncio.to_thread(pipeline.privacy.redact_text, text)
+        except Exception:
+            logger.exception("Redaction of supplied screen text failed")
+            raise HTTPException(
+                status_code=422,
+                detail="screen text could not be redacted safely; nothing was sent",
             )
+        events = await _ingest_screen_text(incident_id, text, source, actor)
+        prediction = None
+    else:
+        result = await pipeline.process_image_event(
+            incident_id=incident_id,
+            image_data=image_data,
+            source=source,
+            actor=actor,
+        )
+        if result.get("error"):
+            raise HTTPException(status_code=422, detail=result["error"])
+        events = list(result.get("events") or [])
+        prediction = None
 
     for event in events:
         await ws_manager.send_event(

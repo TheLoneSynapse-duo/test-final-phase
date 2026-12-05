@@ -1,0 +1,33 @@
+# Production checkout-api Deployment — the file the adopted capacity rule enforces.
+# Peak pods during rollout: 13 replicas + 4 surge = 17.
+# Connection demand: 17 × DB_POOL_SIZE(9) = 153 ≤ the 160 reserved for this service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: prod
+  labels:
+    app: checkout-api
+spec:
+  replicas: 13
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 4
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+    spec:
+      containers:
+        - name: checkout-api
+          image: registry.example.com/checkout-api:v2.14.1
+          env:
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_POOL_SIZE
+              value: "9"
+          resources:
+            limits:
+              memory: 512Mi

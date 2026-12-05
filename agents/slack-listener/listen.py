@@ -39,6 +39,8 @@ async def on_image(data: dict):
             source=EventSource.SLACK,
             actor=data['user'],
         )
+        if result.get("error"):
+            print(f"  !! image dropped (processed locally, text-only): {result['error']}")
         for event in result.get("events", []):
             print(f"  -> Created event: {event.type.value} - {event.content[:50]}")
 

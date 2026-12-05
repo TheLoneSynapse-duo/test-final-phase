@@ -20,6 +20,9 @@
     "deployment": "checkout-api",
     "container": "checkout-api"
   },
+  "manifests": [
+    "deploy/prod/checkout-api/deployment.yaml"
+  ],
   "allocation": {
     "connections": 160,
     "unit": "connections",
