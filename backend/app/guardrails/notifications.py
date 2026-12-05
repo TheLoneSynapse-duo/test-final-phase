@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import logging
 import re
+from uuid import NAMESPACE_URL, uuid5
 from datetime import timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -71,6 +72,7 @@ class NotificationDelivery(BaseModel):
     last_error: Optional[str] = None
     message_ts: Optional[str] = None
     next_retry_at: Optional[str] = None
+    claimed_until: Optional[str] = None
     created_at: str
     updated_at: str
 
@@ -84,7 +86,7 @@ class DeliveryStore:
     def upsert(self, delivery: NotificationDelivery) -> NotificationDelivery:
         raise NotImplementedError
 
-    def claim_pending(self, delivery_id: str) -> bool:
+    def claim_pending(self, delivery_id: str, before: Optional[str] = None) -> bool:
         """Atomically claim a pending delivery for dispatch.
 
         Returns True if the delivery was PENDING and is now being processed.
@@ -139,7 +141,7 @@ class MemoryDeliveryStore(DeliveryStore):
         self._deliveries[delivery.id] = delivery
         return delivery
 
-    def claim_pending(self, delivery_id: str) -> bool:
+    def claim_pending(self, delivery_id: str, before: Optional[str] = None) -> bool:
         """Atomically claim a pending delivery.
 
         Returns True if the delivery was PENDING and is now claimed.
@@ -148,11 +150,27 @@ class MemoryDeliveryStore(DeliveryStore):
         delivery = self._deliveries.get(delivery_id)
         if delivery is None:
             return False
-        if delivery.state != DeliveryState.PENDING:
+        now = _now_iso()
+        if delivery.state not in (DeliveryState.PENDING, DeliveryState.RETRYING):
             return False
-        # Atomically transition to RETRYING (claimed state).
+        if delivery.claimed_until and delivery.claimed_until > now:
+            return False
+        if before and delivery.next_retry_at and delivery.next_retry_at > before:
+            return False
         delivery.state = DeliveryState.RETRYING
+        delivery.claimed_until = _iso_after(60)
         return True
+
+    def find_for_event(self, event_id: str) -> Optional[NotificationDelivery]:
+        return next((item for item in self._deliveries.values() if item.event_id == event_id), None)
+
+    def list_sent(self, service: str, environment: str, pull_request: Optional[str]) -> List[NotificationDelivery]:
+        return [item for item in self._deliveries.values()
+                if item.state == DeliveryState.SENT and item.service == service
+                and item.environment == environment and item.pull_request == pull_request]
+
+    def enqueue(self, delivery: NotificationDelivery) -> NotificationDelivery:
+        return self.get(delivery.id) or self.upsert(delivery)
 
 # ── event model ───────────────────────────────────────────────────────────────
 
@@ -256,10 +274,9 @@ class NotificationDispatcher:
         return delivery
 
     async def _enqueue(self, event: CheckEvent) -> NotificationDelivery:
-        pending = self.delivery_store.list_pending()
-        for p in pending:
-            if p.event_id == event.event_id and p.state in (DeliveryState.PENDING, DeliveryState.RETRYING):
-                return p
+        existing = self.delivery_store.find_for_event(event.event_id)
+        if existing:
+            return existing
 
         existing_sent = self._existing_sent_for(event)
         if existing_sent and existing_sent.commit_sha != event.commit_sha:
@@ -290,18 +307,32 @@ class NotificationDispatcher:
             created_at=_now_iso(),
             updated_at=_now_iso(),
         )
-        return self.delivery_store.upsert(delivery)
+        return self.delivery_store.enqueue(delivery)
 
     def _existing_sent_for(self, event: CheckEvent) -> Optional[NotificationDelivery]:
-        for d in self.delivery_store._deliveries.values():
-            if d.state != DeliveryState.SENT:
-                continue
-            if d.service != event.service or d.environment != event.environment:
-                continue
-            if event.pull_request and d.pull_request != event.pull_request:
-                continue
-            if d.commit_sha != event.commit_sha:
-                return d
+        # A SHA is not a clock. Compare numeric GitHub run IDs when available.
+        for delivery in self.delivery_store.list_sent(event.service, event.environment, event.pull_request):
+            previous = self.event_store.get(delivery.event_id)
+            if previous and str(previous.workflow_run_id or '').isdigit() and str(event.workflow_run_id or '').isdigit():
+                if int(previous.workflow_run_id) > int(event.workflow_run_id):
+                    return delivery
+        return None
+
+    def _suppression_reason(self, event: CheckEvent) -> Optional[str]:
+        prefs = self.prefs_store.load()
+        if not prefs.enabled:
+            return "Notifications disabled"
+        if event.service != prefs.service or event.environment != prefs.environment:
+            return "Event does not match the subscribed service and environment"
+        effective_state = event.check_state
+        if effective_state == "passed":
+            for delivery in self.delivery_store.list_sent(event.service, event.environment, event.pull_request):
+                prior = self.event_store.get(delivery.event_id)
+                if prior and prior.check_state in {"blocked", "review_required", "unavailable"}:
+                    effective_state = "passed_after_correction"
+                    break
+        if effective_state not in prefs.events:
+            return "Event type is not subscribed"
         return None
 
     def _channel_for(self, event: CheckEvent) -> str:
@@ -319,22 +350,16 @@ class NotificationDispatcher:
         pending = self.delivery_store.list_pending(before=until)
         results: List[NotificationDelivery] = []
         for delivery in pending:
-            # Atomically claim this delivery by setting state to RETRYING
-            # only if it's still PENDING (prevents duplicate claims).
-            if delivery.state == DeliveryState.PENDING:
-                claimed = self.delivery_store.claim_pending(delivery.id)
-                if not claimed:
-                    # Another worker claimed it; skip.
-                    continue
-                delivery.state = DeliveryState.RETRYING
-            elif delivery.state != DeliveryState.RETRYING:
-                # Not in a dispatchable state; skip.
+            if not self.delivery_store.claim_pending(delivery.id, before=until):
                 continue
+            delivery.state = DeliveryState.RETRYING
+            delivery.claimed_until = _iso_after(60)
 
             event = self._lookup_event(delivery)
             if event is None:
                 # Event not found; mark as failed.
                 delivery.state = DeliveryState.FAILED
+                delivery.claimed_until = None
                 delivery.last_error = "Event not found"
                 delivery.updated_at = _now_iso()
                 self.delivery_store.upsert(delivery)
@@ -345,8 +370,12 @@ class NotificationDispatcher:
                 result = await self._send(event, delivery)
                 results.append(result)
             except Exception as exc:
+                from .notification_storage import NotificationStorageError
+                if isinstance(exc, NotificationStorageError):
+                    raise
                 logger.warning("Dispatch failed for %s: %s", delivery.id, exc)
                 delivery.state = DeliveryState.FAILED
+                delivery.claimed_until = None
                 delivery.last_error = f"{exc.__class__.__name__}: {exc}"
                 delivery.updated_at = _now_iso()
                 self.delivery_store.upsert(delivery)
@@ -360,8 +389,16 @@ class NotificationDispatcher:
         return event
 
     async def _send(self, event: CheckEvent, delivery: NotificationDelivery) -> NotificationDelivery:
+        suppression = self._suppression_reason(event)
+        if suppression:
+            delivery.state = DeliveryState.FAILED
+            delivery.claimed_until = None
+            delivery.last_error = suppression
+            self.delivery_store.upsert(delivery)
+            return delivery
         if not settings.SLACK_BOT_TOKEN:
             delivery.state = DeliveryState.FAILED
+            delivery.claimed_until = None
             delivery.last_error = "SLACK_BOT_TOKEN not configured"
             delivery.updated_at = _now_iso()
             self.delivery_store.upsert(delivery)
@@ -380,6 +417,7 @@ class NotificationDispatcher:
                 raise http_err
             ts = response.get("ts")
             delivery.state = DeliveryState.SENT
+            delivery.claimed_until = None
             delivery.message_ts = ts
             delivery.last_attempt_at = _now_iso()
             delivery.last_error = None
@@ -389,7 +427,11 @@ class NotificationDispatcher:
             self.delivery_store.upsert(delivery)
             return delivery
         except Exception as exc:
+            from .notification_storage import NotificationStorageError
+            if isinstance(exc, NotificationStorageError):
+                raise
             logger.warning("Slack send failed for %s: %s", delivery.id, exc)
+            delivery.claimed_until = None
             delivery.last_error = f"{exc.__class__.__name__}: {exc}"
             delivery.last_attempt_at = _now_iso()
 
@@ -414,6 +456,8 @@ class NotificationDispatcher:
     async def update_delivery(self, delivery_id: str, event: CheckEvent) -> Optional[NotificationDelivery]:
         delivery = self.delivery_store.get(delivery_id)
         if delivery is None or delivery.state != DeliveryState.SENT:
+            return None
+        if self._suppression_reason(event):
             return None
         if not settings.SLACK_BOT_TOKEN:
             return None
@@ -452,8 +496,8 @@ def _event_id(service: str, environment: str, commit_sha: str, rule_id: str, rul
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 def _delivery_id(event_id: str, at: str) -> str:
-    ts = at[:19].replace("-", "").replace(":", "")
-    return hashlib.sha256(f"{event_id}/{ts}".encode("utf-8")).hexdigest()[:24]
+    # One stable UUID per event fits migration 005 and survives process restarts.
+    return str(uuid5(NAMESPACE_URL, f"dejavu-ops:delivery:{event_id}"))
 
 def _iso_after(seconds: int) -> str:
     return (dt.datetime.now(timezone.utc) + dt.timedelta(seconds=seconds)).isoformat()
@@ -476,12 +520,18 @@ def _sanitize_for_slack(text: str, event: CheckEvent) -> str:
             pass
 
     s = text
-    s = re.sub(r"password\s*[=:]\\s*[^\\s,;]+", "password=[PASSWORD]", s, flags=re.IGNORECASE)
-    s = re.sub(r"bearer\\s+[A-Za-z0-9\\-._~+/]{8,}=*", "bearer [TOKEN]", s, flags=re.IGNORECASE)
-    s = re.sub(r"\\bAKIA[0-9A-Z]{16}\\b", "[AWS_KEY]", s)
-    s = re.sub(r"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[EMAIL]", s)
-    s = re.sub(r"\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", "[IP]", s)
+    patterns = [
+        (r"(?i)(password|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[=:]\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1=[REDACTED]"),
+        (r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*", "Bearer [TOKEN]"),
+        (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[AWS_KEY]"),
+        (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]"),
+        (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[IP]"),
+        (r"(?i)\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|mssql)://[^\s:/@]+:[^\s@/]+@", r"\1://[CREDENTIALS]@"),
+    ]
+    for pattern, replacement in patterns:
+        s = re.sub(pattern, replacement, s)
     return s
+
 
 def _build_message(event: CheckEvent, edit: bool = False) -> tuple[str, list]:
     lines: List[str] = []

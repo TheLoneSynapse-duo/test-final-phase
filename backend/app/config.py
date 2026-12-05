@@ -2,6 +2,9 @@ from pydantic_settings import BaseSettings
 from typing import Optional
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
 class Settings(BaseSettings):
     APP_NAME: str = "DejaVu Ops"
     APP_VERSION: str = "1.0.0"
@@ -15,8 +18,8 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_KEY: str = ""
 
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = DEFAULT_GEMINI_MODEL
+    GEMINI_VISION_MODEL: str = DEFAULT_GEMINI_MODEL
     # gemini-embedding-001 is GA (retired: gemini-embedding-exp-03-07).
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 

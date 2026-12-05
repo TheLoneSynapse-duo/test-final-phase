@@ -12,6 +12,7 @@ embedding and says so — it never fabricates a pseudorandom vector that would
 look like real semantic similarity.
 """
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -35,7 +36,7 @@ MODE_LEXICAL = "lexical-fallback (not semantic: verify retrieval manually)"
 
 class EmbeddingService:
     def __init__(self, model: Optional[str] = None):
-        genai.configure(api_key=settings.GEMINI_API_KEY)
+        genai.configure(api_key=settings.GEMINI_API_KEY, transport="rest")
         self.model = model or getattr(settings, "GEMINI_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
         self.mode = "not-used-yet"
         self._logged_fallback_warning = False
@@ -44,11 +45,13 @@ class EmbeddingService:
         if not (text or "").strip():
             return self._get_zero_embedding()
         try:
-            result = genai.embed_content(
+            result = await asyncio.to_thread(
+                genai.embed_content,
                 model=self.model,
                 content=text,
                 task_type=task_type,
                 output_dimensionality=settings.EMBEDDING_DIMENSION,
+                request_options={"timeout": 30, "retry": None},
             )
             self.mode = MODE_API
             return self._normalize_embedding(result["embedding"])
