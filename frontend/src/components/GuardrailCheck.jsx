@@ -529,6 +529,8 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
             const stored = await guardrailService.rule(RULE_ID, pending.version, 'drafts');
             if (alive) {
               setDraft(stored.rule);
+              setAllocation(String(stored.rule.allocation?.connections ?? ''));
+              setAllocationSource(stored.rule.allocation?.connections ? stored.rule.allocation.source : '');
               setDraftIssues(pending.problems || []);
             }
           } catch {
@@ -620,7 +622,10 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
     setNotice(null);
     try {
       const data = await guardrailService.adopt({
-        rule: draft,
+        rule: {
+          ...draft,
+          allocation: { ...draft.allocation, connections: Number(allocation), source: allocationSource.trim() },
+        },
         reviewed_by: [reviewer],
         pull_request: 'local review',
       });
@@ -877,7 +882,7 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
                 type="button"
                 className="hw-btn dark"
                 onClick={handleAdopt}
-                disabled={busy !== null || !draft || draftIssues.length > 0}
+                disabled={busy !== null || !draft || !(Number(allocation) > 0) || !allocationSource.trim() || !reviewer.trim() || draftIssues.some(issue => !['allocation', 'allocation-source'].includes(issue.code))}
               >
                 {busy === 'adopt' ? <Loader2 size={12} className="animate-spin" /> : <Lock size={12} />}
                 Review &amp; adopt

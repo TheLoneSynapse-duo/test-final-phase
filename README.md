@@ -153,6 +153,9 @@ cd dejavu-ops
    | 2 | `backend/migrations/002_predictions_table.sql` |
    | 3 | `backend/migrations/003_co_responder.sql` |
    | 4 | `backend/migrations/004_postmortem_retrospective.sql` |
+   | 5 | `backend/migrations/005_notifications.sql` |
+   | 6 | `backend/migrations/006_experiences.sql` |
+   | 7 | `backend/migrations/007_experience_practice.sql` |
 
    Skipping or reordering migrations will cause schema errors at runtime.
 
@@ -299,7 +302,19 @@ Interactive OpenAPI docs: `http://localhost:8000/docs` (when the backend is runn
 ### WebSocket
 - `ws://localhost:8000/ws/{client_id}` - Real-time updates
 
-## Manual smoke test (no automated suite yet)
+## Automated tests
+
+From the repository root, install `backend/requirements/test.txt`, then run:
+
+```bash
+python -m pytest backend/tests -q
+npm ci --prefix frontend
+npm run build --prefix frontend
+```
+
+Tests disable external networking and clear integration credentials. HTTP regression tests cover Experience Library routes, seeding, import/export, draft review, storage failure and the CLI-to-notification API contract. See [`docs/INTEGRATION_FIXES.md`](docs/INTEGRATION_FIXES.md) for browser verification and setup details.
+
+## Manual smoke test
 
 With backend and frontend running, and Supabase migrations applied:
 

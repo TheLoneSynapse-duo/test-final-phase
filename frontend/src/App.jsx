@@ -56,7 +56,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('timeline');
   // Three destinations: the deploy check opens first, the war room and rules are one click away.
-  const [nav, setNav] = useState('deploy');
+  const [nav, setNav] = useState(() => new URLSearchParams(window.location.search).has('experience') ? 'experiences' : 'deploy');
   const [focusIncidentId, setFocusIncidentId] = useState(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -514,7 +514,7 @@ export default function App() {
 
       {nav === 'rules' && <RulesView onOpenDeployCheck={() => setNav('deploy')} />}
 
-      {nav === 'experiences' && <Experiences />}
+      {nav === 'experiences' && <Experiences onOpenRules={() => setNav('rules')} />}
 
       {nav === 'incidents' && (currentIncident ? (boardMode ? (
         /* ── board mode: inside the processor ── */

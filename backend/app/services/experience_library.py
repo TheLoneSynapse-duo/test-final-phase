@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
+import uuid
 from datetime import timezone
 from typing import Any, Dict, List, Optional
 
@@ -44,53 +45,58 @@ def _fingerprint(experience: Experience) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def _redact_export(experience: Experience, redact) -> Experience:
+    """Visit every text value, including nested practice notes and attribution."""
+    def visit(value):
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, dict):
+            return {redact(key) if isinstance(key, str) else key: visit(item) for key, item in value.items()}
+        return value
+
+    data = visit(experience.model_dump(mode="json"))
+    # Sanitized content has changed; its original fingerprint is no longer valid.
+    data["content_fingerprint"] = None
+    return Experience(**data)
+
+
 def _sanitize_export(experience: Experience) -> Experience:
-    """Apply redaction to exported experience content."""
-    from app.services.privacy_pipeline import PrivacyPipeline
-
+    """Redact the entire export; a failed redactor must never return raw data."""
     try:
+        from app.services.privacy_pipeline import PrivacyPipeline
         sanitizer = PrivacyPipeline()
+        return _redact_export(experience, lambda value: sanitizer.redact_text(value)[0])
     except Exception:
-        # Fall back to regex redaction if PrivacyPipeline unavailable
         return _regex_sanitize(experience)
-
-    redacted_summary, _ = sanitizer.redact_text(experience.summary)
-    redacted_evidence, _ = sanitizer.redact_text(experience.evidence or "")
-    redacted_impact, _ = sanitizer.redact_text(experience.impact or "")
-    redacted_resolution, _ = sanitizer.redact_text(experience.resolution or "")
-
-    dumped = experience.model_dump()
-    dumped["summary"] = redacted_summary
-    dumped["evidence"] = redacted_evidence if redacted_evidence else experience.evidence
-    dumped["impact"] = redacted_impact if redacted_impact else experience.impact
-    dumped["resolution"] = redacted_resolution if redacted_resolution else experience.resolution
-    return Experience(**{k: v for k, v in dumped.items() if k != "content_fingerprint"})
 
 
 def _regex_sanitize(experience: Experience) -> Experience:
-    """Fallback regex-based sanitization."""
+    """Dependency-free credential/PII redaction when the privacy engine fails."""
     import re
 
-    def redact(text: Optional[str]) -> Optional[str]:
-        if not text:
-            return text
-        text = re.sub(r"AKIA[0-9A-Z]{16}", "[AWS_KEY]", text)
-        text = re.sub(r"[\w.+-]+@[\w-]+\.\w+", "[EMAIL]", text)
-        text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[IP]", text)
-        text = re.sub(
-            r"(?i)(api_key|secret_key|access_token|password)\s*[:=]\s*[\"\\']?[\\w\\-]{6,}",
-            r"\1=[REDACTED]",
-            text,
-        )
+    patterns = [
+        (r"(?i)\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|mssql)://[^\s:/@]+:[^\s@/]+@", r"\1://[CREDENTIALS]@"),
+        (r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*", "Bearer [TOKEN]"),
+        (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[AWS_KEY]"),
+        (r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{16,})\b", "[TOKEN]"),
+        (r"(?i)(?<![\w-])([a-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)[a-z0-9_.-]*)\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1=[REDACTED]"),
+        (r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "[EMAIL]"),
+        (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[IP]"),
+        (r"(?<!\w)(?:\+\d{1,3}[ -]?)?(?:\d[ -]?){10,13}(?!\w)", "[PHONE]"),
+    ]
+
+    def redact(text: str) -> str:
+        for pattern, replacement in patterns:
+            text = re.sub(pattern, replacement, text)
         return text
 
-    return Experience(
-        **experience.model_dump(),
-        summary=redact(experience.summary),
-        evidence=redact(experience.evidence),
-        impact=redact(experience.impact),
-        resolution=redact(experience.resolution),
-    )
+    return _redact_export(experience, redact)
+
+
+class ExperienceStorageError(RuntimeError):
+    """Configured durable storage failed; do not claim an in-memory save succeeded."""
 
 
 class ExperienceLibrary:
@@ -106,210 +112,75 @@ class ExperienceLibrary:
 
     def _get_client(self):
         if self._client is None:
+            if not settings.SUPABASE_URL:
+                self._client = False
+                return False
             try:
                 from supabase import create_client
-
-                self._client = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+                key = settings.SUPABASE_SERVICE_KEY or settings.SUPABASE_KEY
+                self._client = create_client(settings.SUPABASE_URL, key)
             except Exception as exc:
-                logger.warning("Could not create Supabase client for experience library: %s", exc)
-                self._client = False
+                raise ExperienceStorageError("Could not connect to configured experience storage") from exc
         return self._client
 
     def _ensure_tables(self) -> None:
-        """Create experience tables if they do not exist."""
+        """Check the migrated schema without attempting DDL through the data API."""
         client = self._get_client()
-        if not client or client is False:
-            logger.info("Supabase not configured; experience tables will not be created.")
-            return
-
-        try:
-            # Experiences table
-            client.table("experiences").create(
-                {
-                    "id": "init",
-                    "schema_version": 1,
-                    "title": "init",
-                    "summary": "init",
-                    "relevant_roles": ["init"],
-                    "experience_level": "intermediate",
-                    "technology_tags": ["init"],
-                    "service_tags": ["init"],
-                    "mistake_category": "deployment_configuration",
-                    "symptoms": ["init"],
-                    "impact": "init",
-                    "contributing_action": "init",
-                    "contributing_configuration": "init",
-                    "evidence": "init",
-                    "root_cause_confidence": 0.5,
-                    "actions_attempted": ["init"],
-                    "outcomes": ["init"],
-                    "resolution": "init",
-                    "lessons": ["init"],
-                    "prevention_checklist": ["init"],
-                    "source": {"author": "init", "source_type": "demo"},
-                    "incident_date": "init",
-                    "published_at": "init",
-                    "updated_at": "init",
-                    "verification_status": "unverified",
-                    "content_fingerprint": "init",
-                    "imported_from_id": "init",
-                    "import_date": "init",
-                    "importing_user": "init",
-                    "local_notes": "init",
-                    "review_status": "pending",
-                }
-            ).execute()
-            client.table("experiences").delete().eq("id", "init").execute()
-
-            # Imported experiences tracking
-            client.table("imported_experiences").create(
-                {
-                    "id": "init",
-                    "original_experience_id": "init",
-                    "original_author": "init",
-                    "original_source": "init",
-                    "original_incident_date": "init",
-                    "import_date": "init",
-                    "importing_user": "init",
-                    "local_notes": "init",
-                    "review_status": "pending",
-                    "is_update": False,
-                }
-            ).execute()
-            client.table("imported_experiences").delete().eq("id", "init").execute()
-
-            logger.info("Experience tables created/verified in Supabase.")
-        except Exception as exc:
-            logger.warning("Could not create experience tables in Supabase: %s", exc)
-
-    # ── Create / Read / Update ───────────────────────────────────────────────
-
-    async def create_experience(self, create: ExperienceCreate) -> Experience:
-        """Create a new experience record."""
-        client = self._get_client()
-        if client and client is not False:
+        if client:
             try:
-                import json
-
-                data = {
-                    "id": create.source.original_url or f"exp-{hashlib.md5(create.title.encode()).hexdigest()[:8]}",
-                    "schema_version": 1,
-                    "title": create.title,
-                    "summary": create.summary,
-                    "relevant_roles": [r.value for r in create.relevant_roles],
-                    "experience_level": create.experience_level.value,
-                    "technology_tags": create.technology_tags,
-                    "service_tags": create.service_tags,
-                    "mistake_category": create.mistake_category.value,
-                    "symptoms": create.symptoms,
-                    "impact": create.impact,
-                    "contributing_action": create.contributing_action,
-                    "contributing_configuration": create.contributing_configuration,
-                    "evidence": create.evidence,
-                    "root_cause_confidence": create.root_cause_confidence,
-                    "actions_attempted": create.actions_attempted,
-                    "outcomes": create.outcomes,
-                    "resolution": create.resolution,
-                    "lessons": create.lessons,
-                    "prevention_checklist": create.prevention_checklist,
-                    "source": create.source.model_dump(),
-                    "incident_date": create.incident_date,
-                    "published_at": _now_iso(),
-                    "updated_at": _now_iso(),
-                    "verification_status": "unverified",
-                    "content_fingerprint": _fingerprint(
-                        Experience(
-                            id="",
-                            schema_version=1,
-                            title=create.title,
-                            summary=create.summary,
-                            relevant_roles=create.relevant_roles,
-                            experience_level=create.experience_level,
-                            technology_tags=create.technology_tags,
-                            service_tags=create.service_tags,
-                            mistake_category=create.mistake_category,
-                            symptoms=create.symptoms,
-                            impact=create.impact,
-                            contributing_action=create.contributing_action,
-                            contributing_configuration=create.contributing_configuration,
-                            evidence=create.evidence,
-                            root_cause_confidence=create.root_cause_confidence,
-                            actions_attempted=create.actions_attempted,
-                            outcomes=create.outcomes,
-                            resolution=create.resolution,
-                            lessons=create.lessons,
-                            prevention_checklist=create.prevention_checklist,
-                            source=create.source,
-                        )
-                    ),
-                    "imported_from_id": None,
-                    "import_date": None,
-                    "importing_user": None,
-                    "local_notes": None,
-                    "local_practice": create.local_practice,
-                    "review_status": "pending",
-                }
-                # Use deterministic ID from original_url or title hash
-                if not create.source.original_url:
-                    data["id"] = f"exp-{hashlib.md5(create.title.encode()).hexdigest()[:8]}"
-
-                result = client.table("experiences").insert(data).execute()
-                row = result.data[0]
-                return self._row_to_experience(row)
+                client.table("experiences").select("id,local_practice").limit(1).execute()
             except Exception as exc:
-                logger.warning("Supabase experience create failed: %s", exc)
+                raise ExperienceStorageError("Apply experience migrations 006 and 007") from exc
 
-        # Fallback: in-memory only
-        dumped = create.model_dump()
-        if not dumped.get("id"):
-            dumped["id"] = f"exp-{hashlib.md5(create.title.encode()).hexdigest()[:8]}"
-        dumped["schema_version"] = 1
-        dumped["published_at"] = _now_iso()
-        dumped["updated_at"] = _now_iso()
-        dumped["verification_status"] = VerificationStatus.UNVERIFIED.value
-        exp = Experience(**{k: v for k, v in dumped.items() if k not in ("content_fingerprint",)})
+    async def create_experience(
+        self, create: ExperienceCreate, *, imported_from_id: Optional[str] = None,
+        importing_user: Optional[str] = None, local_notes: Optional[str] = None,
+    ) -> Experience:
+        """Persist the same validated record in durable storage or explicit local mode."""
+        data = create.model_dump(mode="json")
+        data.update(
+            id=create.id or f"exp-{uuid.uuid4().hex}", schema_version=1,
+            published_at=create.published_at or _now_iso(), updated_at=_now_iso(),
+            verification_status="unverified", review_status="pending",
+            imported_from_id=imported_from_id,
+            import_date=_now_iso() if imported_from_id else None,
+            importing_user=importing_user, local_notes=local_notes,
+        )
+        exp = Experience(**data)
         exp.content_fingerprint = _fingerprint(exp)
+        client = self._get_client()
+        if client:
+            try:
+                result = client.table("experiences").insert(exp.model_dump(mode="json")).execute()
+                if not result.data:
+                    raise RuntimeError("Database did not return the saved experience")
+                return self._row_to_experience(result.data[0])
+            except Exception as exc:
+                raise ExperienceStorageError("Experience was not saved to configured storage") from exc
         self._in_memory[exp.id] = exp
         return exp
 
     async def get_experience(self, experience_id: str) -> Optional[Experience]:
-        """Get a single experience by ID."""
         client = self._get_client()
-        if client and client is not False:
+        if client:
             try:
-                result = (
-                    client.table("experiences")
-                    .select("*")
-                    .eq("id", experience_id)
-                    .execute()
-                )
-                if result.data and len(result.data) > 0:
-                    return self._row_to_experience(result.data[0])
+                result = client.table("experiences").select("*").eq("id", experience_id).execute()
+                exp = self._row_to_experience(result.data[0]) if result.data else None
             except Exception as exc:
-                logger.warning("Supabase experience get failed: %s", exc)
-
-        # Fallback: check in-memory store
-        if experience_id in self._in_memory:
-            return self._in_memory[experience_id]
-        return None
+                raise ExperienceStorageError("Could not read experience") from exc
+        else:
+            exp = self._in_memory.get(experience_id)
+        return exp if exp and exp.review_status != "rejected" else None
 
     async def list_experiences(
-        self,
-        role: Optional[str] = None,
-        level: Optional[str] = None,
-        category: Optional[str] = None,
-        search: Optional[str] = None,
-        limit: int = 50,
-        offset: int = 0,
+        self, role: Optional[str] = None, level: Optional[str] = None,
+        category: Optional[str] = None, search: Optional[str] = None,
+        limit: int = 50, offset: int = 0,
     ) -> List[ExperienceListItem]:
-        """List experiences with optional filtering."""
         client = self._get_client()
-        results: List[ExperienceListItem] = []
-
-        if client and client is not False:
+        if client:
             try:
-                query = client.table("experiences").select("*")
-
+                query = client.table("experiences").select("*").neq("review_status", "rejected")
                 if role:
                     query = query.contains("relevant_roles", [role])
                 if level:
@@ -317,38 +188,29 @@ class ExperienceLibrary:
                 if category:
                     query = query.eq("mistake_category", category)
                 if search:
-                    # Simple case-insensitive search on title and summary
-                    search_lower = search.lower()
-                    query = query.or_(f"title!ilike('%{search}%')")
-                    query = query.or_(f"summary!ilike('%{search}%')")
-
-                query = query.order("published_at", desc=True).limit(limit).offset(offset)
-                result = query.execute()
-
-                for row in result.data:
-                    exp = self._row_to_experience(row)
-                    results.append(self._to_list_item(exp))
+                    # PostgREST quoted values protect commas/parentheses in search text.
+                    term = search.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))
+                    query = query.or_(f'title.ilike."%{term}%",summary.ilike."%{term}%"')
+                result = query.order("published_at", desc=True).range(offset, offset + limit - 1).execute()
+                return [self._to_list_item(self._row_to_experience(row)) for row in result.data]
             except Exception as exc:
-                logger.warning("Supabase experience list failed: %s", exc)
+                raise ExperienceStorageError("Could not list experiences") from exc
 
-        # In-memory fallback when Supabase not available or query failed
-        if not results:
-            for exp in self._in_memory.values():
-                item = self._to_list_item(exp)
-                if role and role not in [r.value for r in exp.relevant_roles]:
-                    continue
-                if level and exp.experience_level.value != level:
-                    continue
-                if category and exp.mistake_category.value != category:
-                    continue
-                if search:
-                    search_lower = search.lower()
-                    if search_lower not in exp.title.lower() and search_lower not in exp.summary.lower():
-                        continue
-                results.append(item)
-            results.sort(key=lambda r: r.published_at or "", reverse=True)
-
-        return results
+        results = []
+        for exp in self._in_memory.values():
+            if exp.review_status == "rejected":
+                continue
+            if role and role not in exp.relevant_roles:
+                continue
+            if level and exp.experience_level != level:
+                continue
+            if category and exp.mistake_category != category:
+                continue
+            if search and search.lower() not in exp.title.lower() and search.lower() not in exp.summary.lower():
+                continue
+            results.append(self._to_list_item(exp))
+        results.sort(key=lambda item: item.published_at or "", reverse=True)
+        return results[offset:offset + limit]
 
     async def search_experiences(
         self,
@@ -419,41 +281,42 @@ class ExperienceLibrary:
     async def update_experience(
         self, experience_id: str, updates: Dict[str, Any]
     ) -> Optional[Experience]:
-        """Update an experience record."""
+        existing = await self.get_experience(experience_id)
+        if not existing:
+            return None
+        allowed = set(ExperienceCreate.model_fields) - {"id", "published_at", "updated_at"}
+        data = existing.model_dump(mode="json")
+        data.update({key: value for key, value in updates.items() if key in allowed})
+        data["updated_at"] = _now_iso()
+        exp = Experience(**data)
+        exp.content_fingerprint = _fingerprint(exp)
         client = self._get_client()
-        if client and client is not False:
+        if client:
             try:
-                data = {"updated_at": _now_iso()}
-                data.update({k: v for k, v in updates.items() if v is not None})
-
-                result = (
-                    client.table("experiences")
-                    .update(data)
-                    .eq("id", experience_id)
-                    .execute()
-                )
-                if result.data and len(result.data) > 0:
-                    return self._row_to_experience(result.data[0])
+                result = client.table("experiences").update(exp.model_dump(mode="json")).eq("id", experience_id).execute()
+                if not result.data:
+                    raise RuntimeError("Database did not confirm update")
+                return self._row_to_experience(result.data[0])
             except Exception as exc:
-                logger.warning("Supabase experience update failed: %s", exc)
-
-        return None
+                raise ExperienceStorageError("Experience update was not saved") from exc
+        self._in_memory[experience_id] = exp
+        return exp
 
     async def delete_experience(self, experience_id: str) -> bool:
-        """Delete an experience (soft delete via review_status)."""
+        existing = await self.get_experience(experience_id)
+        if not existing:
+            return False
         client = self._get_client()
-        if client and client is not False:
+        if client:
             try:
-                result = (
-                    client.table("experiences")
-                    .update({"review_status": "rejected", "updated_at": _now_iso()})
-                    .eq("id", experience_id)
-                    .execute()
-                )
-                return bool(result.data and len(result.data) > 0)
+                result = client.table("experiences").update({"review_status": "rejected", "updated_at": _now_iso()}).eq("id", experience_id).execute()
+                if not result.data:
+                    raise RuntimeError("Database did not confirm deletion")
+                return True
             except Exception as exc:
-                logger.warning("Supabase experience delete failed: %s", exc)
-        return False
+                raise ExperienceStorageError("Experience deletion was not saved") from exc
+        existing.review_status = "rejected"
+        return True
 
     # ── Import / Export ──────────────────────────────────────────────────────
 
@@ -489,7 +352,7 @@ class ExperienceLibrary:
             try:
                 created = await self.create_experience(
                     ExperienceCreate(
-                        id=exp.id,
+                        id=f"exp-{uuid.uuid4().hex}",
                         title=exp.title,
                         summary=exp.summary,
                         relevant_roles=exp.relevant_roles,
@@ -513,9 +376,14 @@ class ExperienceLibrary:
                         published_at=exp.published_at,
                         updated_at=_now_iso(),
                         local_practice=exp.local_practice,
-                    )
+                    ),
+                    imported_from_id=exp.id,
+                    importing_user=importing_user,
+                    local_notes=local_notes if local_notes is not None else exp.local_notes,
                 )
                 results["imported"].append(created)
+            except ExperienceStorageError:
+                raise
             except Exception as exc:
                 results["failed"].append(
                     {"title": exp.title, "error": str(exc)}
@@ -537,8 +405,8 @@ class ExperienceLibrary:
                 if result.data and len(result.data) > 0:
                     return self._row_to_experience(result.data[0])
             except Exception as exc:
-                logger.warning("Supabase fingerprint lookup failed: %s", exc)
-        return None
+                raise ExperienceStorageError("Could not check experience duplicates") from exc
+        return next((exp for exp in self._in_memory.values() if exp.content_fingerprint == fingerprint), None)
 
     async def export_experience(self, experience_id: str) -> Optional[Dict]:
         """Export a single experience as versioned JSON."""
@@ -562,7 +430,7 @@ class ExperienceLibrary:
             "schema_version": 1,
             "exported_at": export_time,
             "exported_by": "user",  # Would come from auth context
-            "experience_count": len(experience_ids),
+            "experience_count": 0,
             "experiences": [],
         }
 
@@ -572,6 +440,7 @@ class ExperienceLibrary:
                 sanitized = _sanitize_export(exp)
                 collection["experiences"].append(sanitized.model_dump())
 
+        collection["experience_count"] = len(collection["experiences"])
         return collection
 
     # ── Import Preview ───────────────────────────────────────────────────────
@@ -589,6 +458,7 @@ class ExperienceLibrary:
             validation_errors=[],
         )
 
+        seen = set()
         for data in experiences_data:
             # Auto-generate an id if missing for preview/validation purposes
             data_with_id = dict(data)
@@ -605,18 +475,19 @@ class ExperienceLibrary:
             # Check for duplicates
             fingerprint = _fingerprint(exp)
             existing = await self._find_by_fingerprint(fingerprint)
-            if existing:
+            if existing or fingerprint in seen:
                 preview.duplicates.append(
                     {
-                        "original_id": existing.id,
+                        "original_id": existing.id if existing else exp.id,
                         "imported_title": exp.title,
-                        "original_author": existing.source.author,
-                        "original_source": existing.source.original_url,
+                        "original_author": existing.source.author if existing else exp.source.author,
+                        "original_source": existing.source.original_url if existing else exp.source.original_url,
                         "message": "Duplicate — this experience already exists",
                     }
                 )
                 continue
 
+            seen.add(fingerprint)
             # Identify missing information
             missing = []
             if not exp.source.author:
@@ -635,7 +506,7 @@ class ExperienceLibrary:
 
             # Track sanitization
             preview.sanitization_applied.append(
-                f"Exported fields (summary, evidence, impact, resolution) are sanitized"
+                "All exported text fields, including nested notes, are sanitized"
             )
 
             preview.experiences.append(exp)
@@ -704,7 +575,7 @@ class ExperienceLibrary:
             evidence_reference=exp.source.original_url or exp.source.reference,
             explanation=explanation,
             automatic_enforcement_available=(
-                exp.mistake_category.value in ["database_connections", "resource_limits"]
+                exp.mistake_category.value == "database_connections"
             ),
         )
 
@@ -723,52 +594,12 @@ class ExperienceLibrary:
     # ── Row mapping ──────────────────────────────────────────────────────────
 
     def _row_to_experience(self, row: Dict[str, Any]) -> Experience:
-        """Convert a Supabase row to an Experience model."""
-        source_data = row.get("source", {})
-        if isinstance(source_data, str):
+        """Use the canonical model for every persisted field, including practice."""
+        source = row.get("source") or {}
+        if isinstance(source, str):
             import json
-            source_data = json.loads(source_data)
-
-        return Experience(
-            id=row["id"],
-            schema_version=row.get("schema_version", 1),
-            title=row["title"],
-            summary=row["summary"],
-            relevant_roles=[DeveloperRole(r) for r in row.get("relevant_roles", [])],
-            experience_level=ExperienceLevel(row.get("experience_level", "intermediate")),
-            technology_tags=row.get("technology_tags", []),
-            service_tags=row.get("service_tags", []),
-            mistake_category=MistakeCategory(row.get("mistake_category", "deployment_configuration")),
-            symptoms=row.get("symptoms", []),
-            impact=row.get("impact"),
-            contributing_action=row.get("contributing_action"),
-            contributing_configuration=row.get("contributing_configuration"),
-            evidence=row.get("evidence"),
-            root_cause_confidence=row.get("root_cause_confidence", 0.5),
-            actions_attempted=row.get("actions_attempted", []),
-            outcomes=row.get("outcomes", []),
-            resolution=row.get("resolution"),
-            lessons=row.get("lessons", []),
-            prevention_checklist=row.get("prevention_checklist", []),
-            source=ExperienceSource(
-                author=source_data.get("author"),
-                author_expertise_basis=source_data.get("author_expertise_basis"),
-                original_url=source_data.get("original_url"),
-                reference=source_data.get("reference"),
-                source_type=source_data.get("source_type", "shared"),
-                organization=source_data.get("organization"),
-            ),
-            incident_date=row.get("incident_date"),
-            published_at=row.get("published_at"),
-            updated_at=row.get("updated_at"),
-            verification_status=VerificationStatus(row.get("verification_status", "unverified")),
-            content_fingerprint=row.get("content_fingerprint"),
-            imported_from_id=row.get("imported_from_id"),
-            import_date=row.get("import_date"),
-            importing_user=row.get("importing_user"),
-            local_notes=row.get("local_notes"),
-            review_status=row.get("review_status", "pending"),
-        )
+            source = json.loads(source)
+        return Experience(**{**row, "source": source})
 
     def _to_list_item(self, exp: Experience) -> ExperienceListItem:
         """Convert a full Experience to a list item."""
@@ -1063,29 +894,10 @@ DEMO_EXPERIENCES: List[Dict[str, Any]] = [
 ]
 
 
-def seed_demo_experiences(library: ExperienceLibrary) -> None:
-    """Seed the demo experiences into the library if not already present."""
-    import asyncio
-
-    async def _seed():
-        for data in DEMO_EXPERIENCES:
-            # Check if already exists by title
-            existing = await library.list_experiences(search=data["title"])
-            if not existing:
-                from app.models.experience import ExperienceCreate, ExperienceSource
-
-                create = ExperienceCreate(
-                    **data,
-                    source=ExperienceSource(**data["source"]),
-                )
-                try:
-                    await library.create_experience(create)
-                    logger.info("Seeded demo experience: %s", data["title"])
-                except Exception as exc:
-                    logger.warning("Could not seed demo experience %s: %s", data["title"], exc)
-
-    try:
-        asyncio.run(_seed())
-    except RuntimeError:
-        # Event loop already running (in async context)
-        pass
+async def seed_demo_experiences(library: ExperienceLibrary) -> None:
+    """Seed the shared library exactly once without nesting event loops."""
+    library._ensure_tables()
+    for data in DEMO_EXPERIENCES:
+        existing = await library.list_experiences(search=data["title"])
+        if not any(item.title == data["title"] for item in existing):
+            await library.create_experience(ExperienceCreate(**data))
