@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { experienceService } from '../services/api';
 import './Experiences.css';
+import { LessonReview } from './ExperienceAdvisor';
 
 const roleLabels = {
   frontend_developer: 'Frontend Developer',
@@ -664,6 +665,7 @@ function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft, draft
         </div>
 
         <div className="detail-sidebar">
+          <LessonReview experienceId={experience.id} />
           <div className="sidebar-section">
             <h3>Metadata</h3>
             <dl className="metadata-list">
@@ -715,7 +717,7 @@ function ExperienceDetail({ experience, onBack, onCopyLink, onCreateDraft, draft
             </div>
           )}
 
-          {experience.source?.original_url && (
+          {/^https?:\/\//i.test(experience.source?.original_url || '') && (
             <div className="sidebar-section">
               <h3>Source</h3>
               <a

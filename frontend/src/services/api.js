@@ -102,3 +102,13 @@ export const experienceService = {
 };
 
 export default api;
+
+export const advisorService = {
+  review: async (id) => (await api.get(`/experiences/${id}/review`)).data,
+  saveReview: async (id, data, key) => (await api.put(`/experiences/${id}/review`, data,
+    { headers: { 'X-Experience-Review-Key': key } })).data,
+  context: async (id) => (await api.get(`/experiences/advisor/incidents/${id}/context`)).data,
+  saveContext: async (id, data) => (await api.put(`/experiences/advisor/incidents/${id}/context`, data)).data,
+  warnings: async (id) => (await api.get(`/experiences/advisor/incidents/${id}/warnings`)).data,
+  feedback: async (id, value) => (await api.post(`/experiences/advisor/warnings/${id}/feedback`, { value })).data,
+};

@@ -16,6 +16,7 @@ import PipelineStrip from './components/PipelineStrip';
 import CausalGraph from './components/CausalGraph';
 import GuardrailCheck from './components/GuardrailCheck';
 import RulesView from './components/RulesView';
+import ExperienceAdvisor from './components/ExperienceAdvisor';
 
 const typeConfig = {
   action: { icon: Zap, color: '#60a5fa', glow: 'rgba(59,130,246,0.35)', label: 'Action' },
@@ -729,6 +730,17 @@ export default function App() {
               </div>
 
               <PipelineStrip events={events} predictions={incidentPredictions} />
+              <ExperienceAdvisor
+                key={currentIncident.id}
+                incidentId={currentIncident.id}
+                resolved={currentIncident.status === 'resolved'}
+                onOpenLesson={id => {
+                  const url = new URL(window.location.href);
+                  url.searchParams.set('experience', id);
+                  window.history.replaceState(null, '', url);
+                  setNav('experiences');
+                }}
+              />
 
               <div className="engine-actions">
                 <button onClick={() => setActiveTab('graph')} className="hw-btn dark">
