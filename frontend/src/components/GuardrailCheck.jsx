@@ -390,7 +390,7 @@ function VerdictPanel({
 
 /* ── main view ───────────────────────────────────────────────────────────── */
 
-export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIncidents }) {
+export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIncidents, isVisible = true }) {
   const [rules, setRules] = useState([]);
   const [activeRule, setActiveRule] = useState(null);
   const [integration, setIntegration] = useState(null);
@@ -426,6 +426,7 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
   const [apiError, setApiError] = useState(null);
   const [notice, setNotice] = useState(null);
 
+  const wasVisible = useRef(isVisible);
   const seqRef = useRef(0);
   const gutterRef = useRef(null);
 
@@ -529,6 +530,7 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
             const stored = await guardrailService.rule(RULE_ID, pending.version, 'drafts');
             if (alive) {
               setDraft(stored.rule);
+              setReviewer('');
               setAllocation(String(stored.rule.allocation?.connections ?? ''));
               setAllocationSource(stored.rule.allocation?.connections ? stored.rule.allocation.source : '');
               setDraftIssues(pending.problems || []);
@@ -555,6 +557,38 @@ export default function GuardrailCheck({ focusIncidentId, onClearFocus, onOpenIn
     })();
     return () => { alive = false; };
   }, [runCheck]);
+
+  // This view stays mounted to retain edits; reload newly saved drafts on return.
+  useEffect(() => {
+    const opening = isVisible && !wasVisible.current;
+    wasVisible.current = isVisible;
+    if (!opening) return;
+    let alive = true;
+    (async () => {
+      try {
+        const listing = await guardrailService.rules();
+        if (!alive) return;
+        setRules(listing.rules || []);
+        const pending = (listing.rules || [])
+          .filter(item => item.source === 'drafts' && item.rule_id === RULE_ID)
+          .sort((a, b) => b.version - a.version)[0];
+        if (pending && (pending.version !== draft?.version || pending.rule_id !== draft?.rule_id)) {
+          const stored = await guardrailService.rule(RULE_ID, pending.version, 'drafts');
+          if (!alive) return;
+          setDraft(stored.rule);
+          setDraftMeta(null);
+          setDraftIssues(stored.issues || []);
+          setAllocation(String(stored.rule.allocation?.connections ?? ''));
+          setAllocationSource(stored.rule.allocation?.connections ? stored.rule.allocation.source : '');
+          setReviewer('');
+          setNotice({ kind: 'info', text: `Loaded draft from ${stored.rule.incident?.title || 'recorded evidence'}. Verify the allocation and source before adopting it.` });
+        }
+      } catch (err) {
+        if (alive) setNotice({ kind: 'error', text: `Could not load the saved draft. ${describeFailure(err)}` });
+      }
+    })();
+    return () => { alive = false; };
+  }, [isVisible]);
 
   useEffect(() => { loadIncident(sourceIncidentId); }, [sourceIncidentId, loadIncident]);
 

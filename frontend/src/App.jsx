@@ -506,6 +506,7 @@ export default function App() {
       {/* Kept mounted: an edited configuration and an adopted rule survive navigation. */}
       <div className="gr-mount" style={{ display: nav === 'deploy' ? 'flex' : 'none' }}>
         <GuardrailCheck
+          isVisible={nav === 'deploy'}
           focusIncidentId={focusIncidentId}
           onClearFocus={() => setFocusIncidentId(null)}
           onOpenIncidents={() => setNav('incidents')}
